@@ -2,7 +2,9 @@
 
 import json
 import hashlib
+import re
 import time
+from contextlib import nullcontext
 from agent_harness.account_identity import verify_owner_command
 from agent_harness.common import REASONING_LEVELS
 
@@ -36,10 +38,16 @@ ACTIONS = {
     "browse",
     "delete",
     "workspace-default",
+    "workspace-set",
     "transfer-receive-directory",
     "model-capabilities",
 } | PROJECT_AGENT_ACTIONS
 TERMINAL = {"applied", "failed"}
+WORKSPACE_ACTIONS = {"workspace-default", "workspace-set"}
+
+
+def valid_sealed_workspace(value):
+    return isinstance(value, dict) and set(value) == {"version", "epk", "nonce", "ciphertext"}
 
 
 def project_agent_target(action, data):
@@ -48,15 +56,14 @@ def project_agent_target(action, data):
     fields = {"project_id", "id"} if create else {"project_id", "agent_id", "backend_project"}
     if action != "project-agent-delete":
         fields |= {"name", "settings"}
-    if create and "workspace_mode" in data:
+    if action != "project-agent-delete" and "workspace_mode" in data:
         fields.add("workspace_mode")
         mode = data["workspace_mode"]
         if mode == "custom":
             fields.add("sealed_workspace")
-            encrypted = data.get("sealed_workspace")
-            if not isinstance(encrypted, dict) or set(encrypted) != {"version", "epk", "nonce", "ciphertext"}:
+            if not valid_sealed_workspace(data.get("sealed_workspace")):
                 raise ValueError("无效的加密工作目录")
-        elif mode != "dedicated":
+        elif mode not in ("shared", "dedicated"):
             raise ValueError("无效的 Agent 工作目录模式")
     if set(data) != fields:
         raise ValueError("无效的项目 Agent 操作参数")
@@ -98,13 +105,14 @@ class OwnerBackend:
             ).fetchall()
             return {"employees": [dict(r, settings=json.loads(r["settings"])) for r in rows]}
 
-    def command(self, user, command_id):
+    def command(self, user, command_id, *, actions=None):
         with self.store.connect() as db:
             row = db.execute(
-                "SELECT * FROM owner_commands WHERE id=? AND owner_id=?",
+                "SELECT id,state,result,json_extract(envelope,'$.body.action') AS action "
+                "FROM owner_commands WHERE id=? AND owner_id=?",
                 (command_id, user),
             ).fetchone()
-            if not row:
+            if not row or (actions is not None and row["action"] not in actions):
                 raise PermissionError("Unknown owner command")
             return {
                 "id": row["id"],
@@ -112,7 +120,22 @@ class OwnerBackend:
                 "result": json.loads(row["result"]) if row["result"] else None,
             }
 
-    def enqueue(self, user, envelope):
+    def create_project_with_workspace(self, user, name, envelope):
+        verify_owner_command(envelope, expected_account=user)
+        body = envelope["body"]
+        data = body.get("data")
+        project = data.get("project_id") if isinstance(data, dict) else None
+        if (
+            body.get("action") != "workspace-set"
+            or not isinstance(project, str)
+            or not re.fullmatch(r"project-[0-9a-f]{32}", project)
+        ):
+            raise ValueError("无效的新项目工作目录配置")
+        return self.store.project_create(
+            user, name, project=project, setup=lambda db: self.enqueue(user, envelope, db=db)
+        )
+
+    def enqueue(self, user, envelope, *, db=None):
         verify_owner_command(envelope, expected_account=user)
         body = envelope["body"]
         if body.get("domain") != "harness-owner-command-v1" or body.get("account_id") != user:
@@ -125,8 +148,10 @@ class OwnerBackend:
         encoded = canonical(envelope)
         if len(encoded) > 100000:
             raise ValueError("Owner command too large")
-        with self.store.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self.store.connect() if db is None else nullcontext(db) as conn:
+            if db is None:
+                conn.execute("BEGIN IMMEDIATE")
+            db = conn
             node = db.execute("SELECT owner_id FROM nodes WHERE name=?", (target,)).fetchone()
             if not node or node["owner_id"] != user:
                 raise PermissionError("Device belongs to another account")
@@ -137,16 +162,35 @@ class OwnerBackend:
                 ):
                     raise ValueError("Command id already used")
                 return {"id": cid, "state": previous["state"], "duplicate": True}
-            if action == "workspace-default":
+            if action in WORKSPACE_ACTIONS:
                 project_id = data.get("project_id")
                 if not isinstance(project_id, str) or not 1 <= len(project_id) <= 120:
                     raise ValueError("Invalid shared project")
                 self.store.require_member(db, project_id, user, active=True)
+                if action == "workspace-set":
+                    if (
+                        set(data) != {"project_id", "sealed_workspace"}
+                        or body.get("sealed") is not None
+                        or not valid_sealed_workspace(data["sealed_workspace"])
+                    ):
+                        raise ValueError("无效的加密工作目录")
+                    if not self._live_node(db, user, target):
+                        raise ValueError("执行设备已撤销关联")
+                    if self._pending_project_settings(db, target, project_id):
+                        raise ValueError("此设备还有待确认的项目目录或 Agent 配置")
+                    agents = self._inheriting_agents(db, target, project_id)
+                    for agent in agents:
+                        self._require_agent_idle(db, agent)
+                    db.executemany("UPDATE agents SET configuring=1 WHERE id=?", ((agent,) for agent in agents))
+                elif self._pending_project_settings(db, target, project_id, workspaces_only=True):
+                    raise ValueError("工作目录正在等待设备确认")
             elif action in PROJECT_AGENT_ACTIONS:
                 if body.get("sealed") is not None:
                     raise ValueError("项目 Agent 操作必须使用可核对的项目标识")
                 project, identity, backend = project_agent_target(action, data)
                 self.store.require_member(db, project, user, active=True)
+                if self._pending_project_settings(db, target, project, workspaces_only=True):
+                    raise ValueError("工作目录正在等待设备确认")
                 agent = db.execute(
                     "SELECT * FROM agents WHERE node=? AND backend_project=?", (target, backend)
                 ).fetchone()
@@ -234,6 +278,47 @@ class OwnerBackend:
             )
             self.store.emit_account_event(db, [user], "owner-command")
             return {"id": cid, "state": "queued"}
+
+    @staticmethod
+    def _pending_project_settings(db, node, project, *, workspaces_only=False):
+        actions = sorted(WORKSPACE_ACTIONS if workspaces_only else WORKSPACE_ACTIONS | PROJECT_AGENT_ACTIONS)
+        return db.execute(
+            "SELECT 1 FROM owner_commands WHERE node=? AND state IN ('queued','claimed') "
+            "AND json_extract(envelope,'$.body.data.project_id')=? "
+            "AND json_extract(envelope,'$.body.action') IN (" + ",".join("?" for _ in actions) + ") LIMIT 1",
+            (node, project, *actions),
+        ).fetchone()
+
+    def _inheriting_agents(self, db, node, project):
+        modes = {}
+        for row in db.execute(
+            "SELECT envelope FROM owner_commands WHERE node=? AND state='applied' "
+            "AND json_extract(envelope,'$.body.data.project_id')=? "
+            "AND json_extract(envelope,'$.body.action') IN "
+            "('project-agent-create','project-agent-configure','project-agent-delete') ORDER BY created_at,rowid",
+            (node, project),
+        ):
+            body = json.loads(row["envelope"])["body"]
+            action, data = body["action"], body["data"]
+            _, _, backend = project_agent_target(action, data)
+            if action == "project-agent-delete":
+                modes[backend] = "deleted"
+            elif "workspace_mode" in data:
+                modes[backend] = data["workspace_mode"]
+        return [
+            row["id"]
+            for row in db.execute(
+                "SELECT id,backend_project FROM agents WHERE node=? AND project_id=?", (node, project)
+            )
+            if modes.get(row["backend_project"], "shared") == "shared"
+        ]
+
+    def _invalidate_workspace_permissions(self, db, user, agent):
+        rows = db.execute(
+            "SELECT * FROM permission_requests WHERE agent_id=? AND owner_id=? AND state='pending'", (agent, user)
+        ).fetchall()
+        for row in rows:
+            self.store._decide_permission(db, user, row, False)
 
     @staticmethod
     def _recent_models(db, user, node):
@@ -381,7 +466,7 @@ class OwnerBackend:
                         raise ValueError("设备报告的项目 Agent 配置无效")
                     if result.get("name") != data["name"].strip() or type(result.get("enabled")) is not bool:
                         raise ValueError("设备报告的项目 Agent 名称或状态无效")
-                if action == "project-agent-create" and not data.get("workspace_mode"):
+                if action == "project-agent-create" and data.get("workspace_mode", "shared") == "shared":
                     db.execute(
                         "INSERT INTO project_workspaces(project_id,owner_id,node,status,write_policy,updated_at) "
                         "VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,node) DO UPDATE SET "
@@ -411,10 +496,26 @@ class OwnerBackend:
                         (result["name"], model, effort, timeout, int(result["enabled"]), identity),
                     )
                     db.execute("UPDATE pull_bindings SET stages=? WHERE agent_id=?", (json.dumps(stages), identity))
+                    if data.get("workspace_mode") and result.get("workspace_changed") is True:
+                        self._invalidate_workspace_permissions(db, row["owner_id"], identity)
             if action != "project-agent-create":
                 db.execute("UPDATE agents SET configuring=0 WHERE id=?", (identity,))
             self.store.emit_project_event(db, project, "agent")
-        elif action == "workspace-default":
+        elif action in WORKSPACE_ACTIONS:
+            if action == "workspace-set":
+                if state == "applied" and (
+                    set(result) != {"project_id", "configured", "workspace_changed"}
+                    or result["project_id"] != data["project_id"]
+                    or result["configured"] is not True
+                    or type(result["workspace_changed"]) is not bool
+                ):
+                    raise ValueError("设备报告的项目目录配置无效")
+                agents = self._inheriting_agents(db, row["node"], data["project_id"])
+                db.executemany("UPDATE agents SET configuring=0 WHERE id=?", ((agent,) for agent in agents))
+                if state == "applied" and result["workspace_changed"]:
+                    for agent in agents:
+                        self._invalidate_workspace_permissions(db, row["owner_id"], agent)
+                self.store.emit_project_event(db, data["project_id"], "project")
             if state == "applied":
                 db.execute(
                     "INSERT INTO project_workspaces(project_id,owner_id,node,status,write_policy,updated_at) "

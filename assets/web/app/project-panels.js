@@ -1,9 +1,190 @@
 "use strict";
 
+function projectWorkspaceDevices(server) {
+  return (S.dash.devices || []).filter(
+    (device) => (device.server || S.server) === server && !!device.last_seen,
+  );
+}
+
+function projectWorkspaceDeviceOptions(devices) {
+  return [
+    ["", t("选择已接入的机器", "Select a connected device")],
+    ...devices.map((device) => [
+      device.node || device.id,
+      device.name +
+        (device.local ? t(" · 本机", " · This device") : "") +
+        (device.online === false ? t(" · 离线", " · Offline") : ""),
+    ]),
+  ];
+}
+
+function projectWorkspacePathField(parent, selectedDevice, onChange) {
+  const input = field(
+    parent,
+    t("执行机器上的绝对路径", "Absolute path on the device"),
+  );
+  input.maxLength = 4096;
+  if (onChange) input.oninput = onChange;
+  const choose = button(
+    t("选择目录", "Choose folder"),
+    async () => {
+      const device = selectedDevice();
+      if (!device?.local) return;
+      const { path } = await api("workspace-picker");
+      if (path && selectedDevice() === device && input.isConnected !== false) {
+        input.value = path;
+        if (onChange) onChange();
+      }
+    },
+    "small",
+  );
+  choose.hidden = !selectedDevice()?.local;
+  parent.append(choose);
+  return { input, choose };
+}
+
+function projectWorkspaceError(command) {
+  return (
+    localizeDesktopText(command.error || command.result?.error) ||
+    t("工作目录设置失败。", "Couldn't set the working directory.")
+  );
+}
+
+function openProjectWorkspaceSettings(view) {
+  const project = view.project.id;
+  const server = view.server || view.project.server || S.server;
+  const devices = projectWorkspaceDevices(server);
+  const commands = new Map(
+    (view.workspace_commands || []).map((command) => [command.node, command]),
+  );
+  const ready = new Set(
+    (view.workspaces || [])
+      .filter((workspace) => workspace.status === "ready")
+      .map((workspace) => workspace.node),
+  );
+  modal(t("项目工作目录", "Project working directory"), (body, actions) => {
+    actions.append(
+      button(t("返回", "Back"), () =>
+        openProjectSettings(S.view?.project.id === project ? S.view : view),
+      ),
+    );
+    if (!devices.length) {
+      note(
+        body,
+        t(
+          "请先将一台机器接入项目所在的协作服务。",
+          "Connect a device to the project's collaboration service first.",
+        ),
+      );
+      return;
+    }
+    const device = field(
+      body,
+      t("执行机器", "Device"),
+      devices.length === 1 ? devices[0].node || devices[0].id : "",
+      projectWorkspaceDeviceOptions(devices),
+    );
+    const selected = () =>
+      devices.find((item) => (item.node || item.id) === device.value);
+    const details = el("div");
+    body.append(details);
+    const save = button(
+      t("保存目录", "Save folder"),
+      async () => {
+        const node = device.value;
+        const workspacePath = folder.input.value.trim();
+        if (!node || !workspacePath)
+          throw Error(
+            t(
+              "请选择执行机器并填写绝对路径。",
+              "Select a device and enter an absolute path.",
+            ),
+          );
+        const result = await api("workspace-configure", {
+          project,
+          node,
+          server,
+          workspace_path: workspacePath,
+        });
+        if (result.command) commands.set(node, result.command);
+        if (result.configured) ready.add(node);
+        if (device.value === node) render();
+        await refresh(true);
+      },
+      "primary",
+    );
+    actions.append(save);
+    let folder;
+    function render() {
+      details.replaceChildren();
+      const node = device.value;
+      const command = commands.get(node);
+      const pending = command && ["queued", "claimed"].includes(command.state);
+      save.hidden = !node || !!pending;
+      save.disabled = !node || !!pending;
+      if (!node) return;
+      if (pending) {
+        note(
+          details,
+          t(
+            "等待执行机器确认目录。",
+            "Waiting for the device to confirm the folder.",
+          ),
+        );
+        details.append(
+          button(t("检查配置状态", "Check status"), async () => {
+            const status = await api("workspace-command", {
+              command_id: command.id,
+              server,
+            });
+            commands.set(node, status);
+            if (status.state === "applied") ready.add(node);
+            if (device.value === node) render();
+            await refresh(true);
+          }),
+        );
+        return;
+      }
+      if (command?.state === "failed")
+        note(details, projectWorkspaceError(command));
+      const inherited = view.members.filter(
+        (agent) =>
+          agent.node === node &&
+          !["custom", "dedicated"].includes(agent.agent_workspace_mode),
+      );
+      if (inherited.length)
+        note(
+          details,
+          t(
+            `目录更改会应用到：${inherited.map((agent) => agent.name).join("、")}`,
+            `The folder change applies to: ${inherited.map((agent) => agent.name).join(", ")}`,
+          ),
+        );
+      else if (ready.has(node))
+        note(
+          details,
+          t("项目工作目录已设置。", "The project working directory is set."),
+        );
+      folder = projectWorkspacePathField(details, selected, () => {
+        save.disabled = !folder.input.value.trim();
+      });
+      save.disabled = true;
+    }
+    device.onchange = render;
+    render();
+  });
+}
+
 function openProjectSettings(view) {
   const { id: project, name, archived_at: archived } = view.project;
   modal(t("项目设置", "Project settings"), (body, actions) => {
     body.append(el("h3", "", name));
+    if (!archived && view.capabilities?.includes("project_workspace_v1"))
+      body.append(
+        button(t("工作目录", "Working directories"), () =>
+          openProjectWorkspaceSettings(view),
+        ),
+      );
     note(
       body,
       archived

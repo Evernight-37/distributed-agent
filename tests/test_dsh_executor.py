@@ -213,7 +213,10 @@ class DshCommandTests(unittest.TestCase):
     def test_command_shape_and_patch(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            write_json(root / "executor.json", {"executor": "dsh", "model": "deepseek-reasoner"})
+            write_json(
+                root / "executor.json",
+                {"executor": "dsh", "model": "deepseek-reasoner", "provider": "deepseek-official"},
+            )
             argv, scratch = self._command(root)
             self.assertEqual(argv[:2], ["dsh", "--profile"])
             self.assertEqual(argv[2], "headless")
@@ -440,7 +443,7 @@ class DshPatchJsonTests(unittest.TestCase):
     def test_patch_is_valid_json_without_yaml_expressions(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            write_json(root / "executor.json", {"executor": "dsh"})
+            write_json(root / "executor.json", {"executor": "dsh", "provider": "deepseek-official"})
             executors.command(root, "dsh", dict(PROJECT), None, scratch=root / "job")
             text = (root / "job" / "dsh-patch.json").read_text(encoding="utf-8")
             self.assertNotIn("!!js", text)

@@ -149,24 +149,28 @@ async function checkProjectAgentForms() {
   let actionBar;
   let modalBody;
   let fields;
+  let modalTitle;
+  let english = false;
+  let workspaceCommand;
   const calls = [];
   let failWorkOnce = false;
   const copied = [];
   const jumped = [];
   const context = vm.createContext({
     S: state,
-    t: (chinese) => chinese,
+    t: (chinese, englishValue) => (english ? englishValue : chinese),
     interfaceLocale: () => "zh-CN",
     FoolshipDesktop: { render: {}, components: {}, events: {} },
     el: element,
     button: (label, click) => ({ label, click }),
-    field: (parent, label, value, options) => {
+    field: (parent, label, value = "", options) => {
       const input = { value, options };
       fields.set(label, input);
       parent.append(input);
       return input;
     },
-    modal: (_title, render) => {
+    modal: (title, render) => {
+      modalTitle = title;
       actionBar = element("footer");
       modalBody = element("main");
       fields = new Map();
@@ -184,14 +188,21 @@ async function checkProjectAgentForms() {
     note() {},
     notify() {},
     deviceName: () => "设备 A",
+    serviceName: (name) => name,
     refresh: async () => {},
-    api: async (action, payload) => {
+    api: async (action, payload = {}) => {
       calls.push([action, JSON.parse(JSON.stringify(payload))]);
       if (action === "project-work" && failWorkOnce) {
         failWorkOnce = false;
         throw new Error("temporary failure");
       }
-      if (action === "workspace-configure") return { pending: true };
+      if (action === "workspace-configure")
+        return { pending: true, command: workspaceCommand };
+      if (action === "workspace-command")
+        return { id: payload.command_id, state: "applied" };
+      if (action === "workspace-picker") return { path: "D:\\work" };
+      if (action === "dashboard") return state.dash;
+      if (action === "new-project") return { id: "project-new" };
       if (action === "project")
         return { ...view, workspaces: [{ node: "worker-a", status: "ready" }] };
       return {};
@@ -336,6 +347,61 @@ async function checkProjectAgentForms() {
     "mcp-approval-policy",
     { project: "project-a", kinds: ["permission"] },
   ]);
+
+  const oneOperation = {
+    id: "native-approval-one",
+    state: "pending",
+    expires_at: Date.now() / 1000 + 60,
+    operation: {
+      kind: "command",
+      command: 'Write-Output "<example>"',
+      cwd: "D:\\work\\project-a",
+      reason: "Verify a restricted command",
+    },
+  };
+  context.confirmPermissionRequest("project-a", agent, oneOperation, true);
+  assert.equal(modalTitle, "批准此操作");
+  const details = modalBody.children.find((node) => node.tag === "dl");
+  assert.ok(
+    details.children.some(
+      (node) => node.text === oneOperation.operation.command,
+    ),
+  );
+  assert.ok(
+    details.children.some((node) => node.text === oneOperation.operation.cwd),
+  );
+  await findButton("确认批准").click();
+  assert.deepEqual(calls.at(-1), [
+    "permission-decide",
+    { project: "project-a", request_id: "native-approval-one", approve: true },
+  ]);
+  english = true;
+  context.confirmPermissionRequest("project-a", agent, oneOperation, false);
+  assert.equal(modalTitle, "Deny this operation");
+  await findButton("Confirm denial").click();
+  assert.equal(calls.at(-1)[1].approve, false);
+  const scopedDetails = context.projectPermissionDetails({
+    kind: "file",
+    changes: ["D:\\work\\old.txt", "D:\\work\\new.txt"],
+    network: { protocol: "https", host: "example.test" },
+  });
+  assert.deepEqual(
+    scopedDetails.children.map((node) => node.text),
+    [
+      "Files",
+      "D:\\work\\old.txt\nD:\\work\\new.txt",
+      "Network destination",
+      "https · example.test",
+    ],
+  );
+  english = false;
+  context.confirmPermissionRequest(
+    "project-a",
+    agent,
+    { ...oneOperation, state: "cancelled" },
+    true,
+  );
+  assert.equal(modalTitle, "Deny this operation");
 
   const admin = { id: "agent-admin", name: "管理员小蓝" };
   const traceView = {
@@ -551,6 +617,95 @@ async function checkProjectAgentForms() {
   await findButton("创建").click();
   assert.equal("source_message_id" in calls.at(-1)[1], false);
   assert.equal("conversation_id" in calls.at(-1)[1], false);
+
+  view.capabilities = ["agent_workspace_v1", "project_workspace_v1"];
+  view.workspaces = [{ node: "worker-a", status: "ready" }];
+  await context.openProjectAgentForm();
+  assert.equal(fields.get("工作目录").value, "shared");
+  fields.get("执行机器").value = "worker-a";
+  fields.get("执行机器").onchange();
+  fields.get("Agent 名称").value = "默认目录 Agent";
+  fields.get("模型 ID").value = "deepseek-flash";
+  await findButton("创建 Agent").click();
+  assert.equal(calls.at(-1)[0], "project-agent-create");
+  assert.equal("workspace_mode" in calls.at(-1)[1], false);
+
+  await context.openProjectAgentForm({
+    ...agent,
+    agent_workspace_mode: "custom",
+  });
+  assert.equal(fields.get("工作目录").value, "custom");
+  await findButton("保存设置").click();
+  assert.equal("workspace_mode" in calls.at(-1)[1], false);
+  fields.get("工作目录").value = "shared";
+  fields.get("工作目录").onchange();
+  await findButton("保存设置").click();
+  assert.equal(calls.at(-1)[1].workspace_mode, "shared");
+  assert.equal("workspace_path" in calls.at(-1)[1], false);
+  fields.get("工作目录").value = "custom";
+  fields.get("工作目录").onchange();
+  fields.get("执行机器上的绝对路径").value = "/srv/agent";
+  await findButton("保存设置").click();
+  assert.equal(calls.at(-1)[1].workspace_mode, "custom");
+  assert.equal(calls.at(-1)[1].workspace_path, "/srv/agent");
+
+  workspaceCommand = { id: "workspace-one", state: "queued" };
+  context.openProjectWorkspaceSettings(view);
+  assert.equal(modalTitle, "项目工作目录");
+  fields.get("执行机器上的绝对路径").value = "/srv/team";
+  await findButton("保存目录").click();
+  assert.deepEqual(calls.at(-1), [
+    "workspace-configure",
+    {
+      project: "project-a",
+      node: "worker-a",
+      server,
+      workspace_path: "/srv/team",
+    },
+  ]);
+  assert.equal(findButton("保存目录").hidden, true);
+  await findIn(modalBody, "检查配置状态").click();
+  assert.deepEqual(calls.at(-1), [
+    "workspace-command",
+    { command_id: "workspace-one", server },
+  ]);
+  assert.equal(findButton("保存目录").hidden, false);
+
+  vm.runInContext(dashboard, context);
+  context.openProject = async (id) => assert.equal(id, "project-new");
+  state.dash.services = [
+    { server, hosted_by_me: true, workspace_capable: true },
+  ];
+  state.dash.local_node = "local-worker";
+  english = true;
+  context.newProject();
+  assert.equal(modalTitle, "New project");
+  fields.get("Project name").value = "Source code";
+  fields.get("Project name").oninput();
+  assert.equal(findButton("Create and open").disabled, true);
+  const picker = findIn(modalBody, "Choose folder");
+  assert.equal(picker.hidden, false);
+  await picker.click();
+  assert.equal(fields.get("Absolute path on the device").value, "D:\\work");
+  assert.equal(findButton("Create and open").disabled, false);
+  fields.get("Collaboration service").value = server;
+  fields.get("Collaboration service").onchange();
+  assert.equal(fields.get("Device").value, "worker-a");
+  assert.equal(fields.get("Absolute path on the device").value, "");
+  assert.equal(findIn(modalBody, "Choose folder").hidden, true);
+  await assert.rejects(findButton("Create and open").click(), /absolute path/);
+  fields.get("Absolute path on the device").value = "/srv/new-project";
+  fields.get("Absolute path on the device").oninput();
+  await findButton("Create and open").click();
+  assert.deepEqual(calls.at(-2), [
+    "new-project",
+    {
+      name: "Source code",
+      server,
+      node: "worker-a",
+      workspace_path: "/srv/new-project",
+    },
+  ]);
 }
 
 Promise.all([checkInterfaceLanguage(), checkProjectAgentForms()]).then(

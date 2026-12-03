@@ -7,11 +7,20 @@ import importlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
 import traceback
 from pathlib import Path
 
+from agent_harness.codex_approvals import REQUEST_METHODS, CodexApprovals
+from agent_harness.codex_local_auth import (
+    CodexLoginBridge,
+    isolated_environment,
+    read_local_login,
+    receiver_home,
+    windows_sandbox_configuration,
+)
 from agent_harness.usage import CodexThreadUsage
 
 DEFAULT_IDLE_SECONDS = 300
@@ -21,7 +30,7 @@ ROOT = None
 
 def configure_runtime(root):
     global ROOT, AppServer, PublicReplyDecoder, lock, read_json, rotate_log, write_json
-    global worker, GROUP_RULES, cli_path, codex_login_status, effective_model
+    global worker, GROUP_RULES, cli_path, effective_model
     global execution_timeout, executor_environment, job_dir, now, process_stamp, project_dir
     root = Path(root).resolve()
     if not root.is_dir():
@@ -38,7 +47,7 @@ def configure_runtime(root):
         common.write_json,
     )
     GROUP_RULES = worker.GROUP_RULES
-    cli_path, codex_login_status = worker.cli_path, worker.codex_login_status
+    cli_path = worker.cli_path
     effective_model, execution_timeout = (
         worker.effective_model,
         worker.execution_timeout,
@@ -102,8 +111,12 @@ class WarmManager:
         )
         self.directory = project_dir(project)
         self.server = self.stage = self.stderr = None
+        self.cwd = None
         self.project_server = None
         self.proxy_environment = None
+        self.login_bridge = None
+        self.approvals = None
+        self.windows_sandbox = None
         # A thread stays attached to one app-server for that process lifetime.
         # Calling thread/resume again on the same server asks Codex to create a
         # second writer for a thread it already owns and is rejected.
@@ -160,18 +173,25 @@ class WarmManager:
         )
         raise RuntimeError(reason)
 
-    def ensure_server(self, stage, cwd, project_server=None, *, network=None):
+    def ensure_server(self, stage, cwd, project_server=None, *, network=None, login=None):
         from agent_harness.common import PROXY_ENV_KEYS
 
-        env = local_env(network)
+        env = isolated_environment(ROOT, local_env(network))
         proxy_environment = {key: value for key, value in env.items() if key.upper() in PROXY_ENV_KEYS}
+        windows_sandbox, prefer_mxc = windows_sandbox_configuration() if login else (None, False)
+        current = self.login_bridge.current if self.login_bridge else None
         if (
             self.server
             and self.stage == stage
+            and self.cwd == cwd
             and self.project_server == project_server
             and self.proxy_environment == proxy_environment
+            and self.windows_sandbox == (windows_sandbox, prefer_mxc)
+            and (current.account_id if current else None) == (login.account_id if login else None)
             and self.server.process.poll() is None
         ):
+            if login:
+                self.login_bridge.authorize(self.server, login)
             return self.server
         from agent_harness.project_tool_mcp import SERVER_NAME, server_override
 
@@ -180,6 +200,10 @@ class WarmManager:
         rotate_log(stderr_path)
         self.stderr = stderr_path.open("ab")
         command = server_command(stage)
+        if windows_sandbox:
+            command += ["-c", "windows.sandbox=" + json.dumps(windows_sandbox)]
+            if prefer_mxc:
+                command += ["-c", "features.prefer_mxc=true"]
         probe = AppServer(command, cwd, env, self.stderr)
         try:
             names = mcp_names(probe)
@@ -192,24 +216,45 @@ class WarmManager:
                 command += ["-c", "mcp_servers." + name + '={command="",enabled=false}']
         if project_server:
             command += ["-c", server_override(project_server)]
-        self.server = AppServer(command, cwd, env, self.stderr)
-        configured = (self.server.call("config/read", {"includeLayers": False}, 20).get("config") or {}).get(
-            "mcp_servers"
-        ) or {}
-        if project_server:
-            active = configured.pop(SERVER_NAME, None)
-            if not isinstance(active, dict) or any(active.get(key) != value for key, value in project_server.items()):
-                self.close_server()
-                raise RuntimeError("Could not install this job's MCP tool scope")
-        if any(not isinstance(item, dict) or item.get("enabled") is not False for item in configured.values()):
+        self.login_bridge = CodexLoginBridge() if login else None
+        auth_options = (
+            {
+                "request_handlers": {"account/chatgptAuthTokens/refresh": self.login_bridge.refresh},
+                "deferred_requests": REQUEST_METHODS,
+            }
+            if self.login_bridge
+            else {}
+        )
+        try:
+            self.server = AppServer(command, cwd, env, self.stderr, **auth_options)
+            configuration = self.server.call("config/read", {"includeLayers": False}, 20).get("config") or {}
+            if windows_sandbox and (configuration.get("windows") or {}).get("sandbox") != windows_sandbox:
+                raise RuntimeError("Codex 接收端未能启用要求的 Windows 沙箱，请检查本机 Codex 的沙箱设置")
+            configured = configuration.get("mcp_servers") or {}
+            if project_server:
+                active = configured.pop(SERVER_NAME, None)
+                if not isinstance(active, dict) or any(
+                    active.get(key) != value for key, value in project_server.items()
+                ):
+                    raise RuntimeError("Could not install this job's MCP tool scope")
+            if any(not isinstance(item, dict) or item.get("enabled") is not False for item in configured.values()):
+                raise RuntimeError("Could not disable inherited MCP servers for the group worker")
+            if self.login_bridge:
+                self.login_bridge.authorize(self.server, login)
+        except BaseException:
             self.close_server()
-            raise RuntimeError("Could not disable inherited MCP servers for the group worker")
+            raise
         self.stage = stage
+        self.cwd = cwd
         self.project_server = project_server
         self.proxy_environment = proxy_environment
+        self.windows_sandbox = (windows_sandbox, prefer_mxc)
         return self.server
 
     def close_server(self):
+        if self.approvals:
+            self.approvals.cancel_all()
+            self.approvals = None
         if self.server:
             self.server.close()
             self.server = None
@@ -217,7 +262,10 @@ class WarmManager:
             self.stderr.close()
             self.stderr = None
         self.project_server = None
+        self.cwd = None
         self.proxy_environment = None
+        self.login_bridge = None
+        self.windows_sandbox = None
         self.attached_thread_ids.clear()
 
     def attach_thread(self, server, settings, existing):
@@ -263,13 +311,19 @@ class WarmManager:
         contract = json.loads(config["prompt"])
         stage = contract.get("stage", "discuss")
         turn = worker.contract_spec(config)
-        full_access = "full_access" in (turn.get("grants") or [])
         cwd = project["remote_path"]
+        if "full_access" in (turn.get("grants") or []):
+            raise PermissionError("Codex requires approval for each operation")
+        native_approvals = (
+            contract.get("codex_native_approvals") is True
+            and not config.get("strict_guard")
+            and not path.resolve().is_relative_to(Path(cwd).resolve())
+            and not path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+        )
+        approval_policy = "on-request" if native_approvals else "never"
         kind = worker.executors.CODEX
         network = project.get("network")
-        login = codex_login_status(cli_path(ROOT, kind), ROOT, kind, network=network)
-        if not login["logged_in"]:
-            raise RuntimeError(login["login_error"])
+        login = read_local_login()
         policy = worker.project_action_policy(config)
         project_tools = False
         file_delivery = turn.get("project_file_delivery") is True
@@ -278,23 +332,26 @@ class WarmManager:
             from agent_harness.project_tool_mcp import server_settings
 
             project_tools = bool(tool_specs(policy, file_delivery=file_delivery))
-        server = self.ensure_server(stage, cwd, server_settings(path) if project_tools else None, network=network)
+        server = self.ensure_server(
+            stage, cwd, server_settings(path) if project_tools else None, network=network, login=login
+        )
         requested_model, actual_effort = worker.executors.effective_request(ROOT, project, kind=kind)
         existing = config.get("thread_id")
         settings = {
             "model": requested_model,
             "modelProvider": "openai",
             "cwd": cwd,
-            "approvalPolicy": "never",
-            "sandbox": (
-                "danger-full-access" if full_access else "workspace-write" if stage == "implement" else "read-only"
-            ),
+            "approvalPolicy": approval_policy,
+            "sandbox": "workspace-write" if stage == "implement" else "read-only",
         }
-        thread_id, replacement_reason = self.attach_thread(server, settings, existing)
+        same_account = config.get("codex_account") == login.account_marker
+        thread_id, replacement_reason = self.attach_thread(server, settings, existing if same_account else None)
+        if existing and not same_account:
+            replacement_reason = "codex_account_changed"
         with lock(ROOT / "registry.lock"):
             write_json(
                 self.directory / config.get("session_file", "session.json"),
-                {"thread_id": thread_id, "last_job": job},
+                {"thread_id": thread_id, "last_job": job, "codex_account": login.account_marker},
             )
         prompt = worker.managed_prompt(
             config,
@@ -302,11 +359,10 @@ class WarmManager:
             policy,
             project_tools=project_tools,
             file_delivery=file_delivery,
+            codex_approvals=native_approvals,
         )
         (path / "prompt.txt").write_text(prompt, encoding="utf-8")
-        if full_access:
-            sandbox = {"type": "dangerFullAccess"}
-        elif stage == "implement":
+        if stage == "implement":
             sandbox = {"type": "workspaceWrite", "writableRoots": [cwd], "networkAccess": False}
         else:
             sandbox = {"type": "readOnly"}
@@ -331,13 +387,15 @@ class WarmManager:
                 "cwd": cwd,
                 "model": requested_model,
                 **({"effort": actual_effort} if actual_effort is not None else {}),
-                "approvalPolicy": "never",
+                "approvalPolicy": approval_policy,
                 "sandboxPolicy": sandbox,
                 "outputSchema": response_schema(policy, project_tools=project_tools),
             },
             40,
         )["turn"]["id"]
+        approvals = self.approvals = CodexApprovals(path, server, thread_id, turn_id, native_approvals)
         deadline = time.monotonic() + execution_timeout(config)
+        last_poll = time.monotonic()
         decoder = PublicReplyDecoder()
         usage = CodexThreadUsage()
         report = None
@@ -348,12 +406,19 @@ class WarmManager:
         if isinstance(grace, bool) or not isinstance(grace, (int, float)) or not 1 <= grace <= 30:
             grace = DEFAULT_INTERRUPT_GRACE_SECONDS
         while True:
+            current_poll = time.monotonic()
+            if approvals.pending:
+                # Waiting for the owner does not consume the model's execution time.
+                deadline += current_poll - last_poll
+            last_poll = current_poll
             if (path / "cancel.json").exists():
                 cancelled = True
             if time.monotonic() >= deadline:
                 timed_out = True
             if (cancelled or timed_out) and not interrupted:
                 interrupted = True
+                approvals.enabled = False
+                approvals.cancel_all()
                 interrupt_deadline = time.monotonic() + grace
                 try:
                     server.call(
@@ -374,6 +439,7 @@ class WarmManager:
                 self.close_server()
                 return
             try:
+                approvals.poll()
                 event = server.event(0.2)
             except TimeoutError:
                 continue
@@ -389,7 +455,7 @@ class WarmManager:
                 )
                 self.close_server()
                 return
-            if "id" in event:
+            if approvals.handle(event) or "id" in event:
                 continue
             method, params = event.get("method"), event.get("params") or {}
             if params.get("turnId") not in {None, turn_id}:
@@ -414,6 +480,8 @@ class WarmManager:
                         (path / "report.txt").write_text(report, encoding="utf-8")
                         self.update_state(path, reply_draft=parsed["reply"][:16000])
             elif method == "turn/completed" and (params.get("turn") or {}).get("id") == turn_id:
+                approvals.cancel_all()
+                self.approvals = None
                 turn = params["turn"]
                 status = (
                     "cancelled"
@@ -424,8 +492,10 @@ class WarmManager:
                     if turn.get("status") == "completed" and report
                     else "failed"
                 )
-                effective = effective_model(thread_id, started, kind=kind)
+                effective = effective_model(thread_id, started, kind=kind, home=receiver_home(ROOT))
                 error = (turn.get("error") or {}).get("message") if status == "failed" else None
+                if status == "failed" and self.login_bridge and self.login_bridge.refresh_error:
+                    error = self.login_bridge.refresh_error
                 if status == "needs_review":
                     if effective and effective != requested_model:
                         error = "Effective model differs from requested model"

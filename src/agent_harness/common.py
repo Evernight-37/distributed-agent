@@ -211,4 +211,7 @@ def validate_project(data):
         raise ValueError("Timeout must be between 30 and 86400 seconds")
     if not isinstance(data.get("strict_worktree", False), bool):
         raise ValueError("strict_worktree must be boolean")
+    revision = data.get("workspace_revision", 0)
+    if type(revision) is not int or not 0 <= revision <= 2**63 - 1:
+        raise ValueError("Invalid workspace revision")
     return data

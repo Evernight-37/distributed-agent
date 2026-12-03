@@ -240,7 +240,13 @@ class ProductionFlow(unittest.TestCase):
                 call(b, "device-claim", {"request_id": req["request_id"]})
                 self.assertEqual(a.identity["account_id"], b.identity["account_id"])
                 self.assertNotEqual(a.identity["private_key"], b.identity["private_key"])
-                project = call(a, "new-project", {"name": "独立测试项目"})
+                work = root / "project"
+                work.mkdir()
+                self.assertFalse(a.invoke("new-project", {"name": "未选目录"})["ok"])
+                project = call(
+                    a, "new-project", {"name": "独立测试项目", "node": b.profile["node"], "workspace_path": str(work)}
+                )
+                self.assertEqual(project["workspace_command"]["state"], "queued")
                 pid = project.get("id", project.get("project", {}).get("id"))
                 call(
                     a,
@@ -248,12 +254,16 @@ class ProductionFlow(unittest.TestCase):
                     {"name": "第二台员工", "node": b.profile["node"]},
                 )
                 connector = Connector(b._runtime().config_path)
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
+                self.assertEqual(
+                    call(a, "workspace-command", {"command_id": project["workspace_command"]["id"], "server": url})[
+                        "state"
+                    ],
+                    "applied",
+                )
                 employees = call(a, "dashboard")["employees"]
                 self.assertEqual(len(employees), 1)
                 employee = employees[0]["id"]
-                work = root / "project"
-                work.mkdir()
                 call(
                     a,
                     "employee-configure",
@@ -267,7 +277,7 @@ class ProductionFlow(unittest.TestCase):
                         "timeout": 600,
                     },
                 )
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
                 OwnerControl(connector)._configure_workspace({"project_id": pid, "path": str(work)})
                 b._rpc("workspace-ready", {"project": pid})
                 workspace_view = call(a, "project", {"id": pid})["workspaces"]
@@ -275,8 +285,8 @@ class ProductionFlow(unittest.TestCase):
                 self.assertNotIn("path", workspace_view[0])
                 self.assertNotIn("remote_path", workspace_view[0])
                 call(a, "employee-dispatch", {"id": employee, "project": pid})
-                connector.cycle()
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
+                connector.cycle(wait_seconds=0)
                 view = call(a, "project", {"id": pid, "visit": True})
                 self.assertEqual(view["members"][0]["employee_id"], employee)
                 call(b, "message", {"project": pid, "body": "跨设备消息"})
@@ -285,8 +295,8 @@ class ProductionFlow(unittest.TestCase):
                     "跨设备消息",
                 )
                 call(a, "employee-withdraw", {"id": employee, "project": pid})
-                connector.cycle()
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
+                connector.cycle(wait_seconds=0)
                 self.assertEqual(call(a, "project", {"id": pid})["members"], [])
                 call(
                     a,
@@ -301,8 +311,8 @@ class ProductionFlow(unittest.TestCase):
                         "timeout": 600,
                     },
                 )
-                connector.cycle()
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
+                connector.cycle(wait_seconds=0)
                 self.assertFalse(connector.bindings()[0]["enabled"])
                 alpha_settings = {
                     "name": "实现 Agent",
@@ -313,18 +323,19 @@ class ProductionFlow(unittest.TestCase):
                     "timeout": 600,
                     "strict_worktree": True,
                 }
-                second = call(a, "new-project", {"name": "独立评审项目"})["id"]
-                OwnerControl(connector)._configure_workspace({"project_id": second, "path": str(work)})
-                b._rpc("workspace-ready", {"project": second})
                 remote = b.profile["node"]
+                second = call(a, "new-project", {"name": "独立评审项目", "node": remote, "workspace_path": str(work)})[
+                    "id"
+                ]
+                connector.cycle(wait_seconds=0)
                 call(a, "project-agent-create", {**alpha_settings, "project": pid, "node": remote})
                 call(
                     a,
                     "project-agent-create",
                     {**alpha_settings, "project": second, "node": remote, "name": "评审 Agent", "stages": ["review"]},
                 )
-                connector.cycle()
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
+                connector.cycle(wait_seconds=0)
                 alpha = call(a, "project", {"id": pid})["members"][0]
                 beta = call(a, "project", {"id": second})["members"][0]
                 self.assertNotEqual(alpha["id"], beta["id"])
@@ -334,19 +345,37 @@ class ProductionFlow(unittest.TestCase):
                     "project-agent-configure",
                     {**alpha_settings, "project": pid, "agent_id": alpha["id"], "timeout": 300},
                 )
-                connector.cycle()
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
+                connector.cycle(wait_seconds=0)
                 changed = call(a, "project", {"id": pid})["members"][0]
                 unchanged = call(a, "project", {"id": second})["members"][0]
                 self.assertEqual(changed["id"], alpha["id"])
                 self.assertEqual(changed["project_agent_settings"]["timeout"], 300)
                 self.assertEqual(unchanged["project_agent_settings"]["timeout"], 600)
+                review_workspace = root / "review checkout"
+                review_workspace.mkdir()
+                configured = call(
+                    a,
+                    "workspace-configure",
+                    {"project": second, "node": remote, "workspace_path": str(review_workspace)},
+                )
+                self.assertTrue(configured["pending"])
+                self.assertEqual(configured["command"]["state"], "queued")
+                self.assertEqual(call(a, "project", {"id": second})["workspace_commands"][0]["state"], "queued")
+                connector.cycle(wait_seconds=0)
+                workspace_status = call(
+                    a, "workspace-command", {"command_id": configured["command"]["id"], "server": url}
+                )
+                self.assertEqual(workspace_status["state"], "applied")
+                for member, expected in ((alpha, work), (beta, review_workspace)):
+                    record = read_json(connector.root / "projects" / member["backend_project"] / "project.json")
+                    self.assertEqual(Path(record["remote_path"]), expected.resolve())
                 call(a, "project-agent-delete", {"project": pid, "agent_id": alpha["id"]})
-                connector.cycle()
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
+                connector.cycle(wait_seconds=0)
                 self.assertEqual(call(a, "project", {"id": pid})["members"], [])
                 self.assertEqual(call(a, "project", {"id": second})["members"][0]["id"], beta["id"])
-                with self.assertRaisesRegex(ValueError, "existing absolute directory"):
+                with self.assertRaisesRegex(ValueError, "找不到指定的绝对目录"):
                     OwnerControl(connector)._configure_workspace({"project_id": pid, "path": str(root / "missing")})
                 checkout = root / "remote-checkout"
                 checkout.mkdir()
@@ -364,8 +393,8 @@ class ProductionFlow(unittest.TestCase):
                             **fields,
                         },
                     )
-                connector.cycle()
-                connector.cycle()
+                connector.cycle(wait_seconds=0)
+                connector.cycle(wait_seconds=0)
                 members = call(a, "project", {"id": pid})["members"]
                 paths = {
                     m["name"]: Path(
@@ -380,7 +409,7 @@ class ProductionFlow(unittest.TestCase):
                 call(a, "device-revoke", {"id": b.profile["node"]})
                 self.assertFalse(b.invoke("dashboard")["ok"])
                 with self.assertRaises(Exception):
-                    connector.cycle()
+                    connector.cycle(wait_seconds=0)
                 profile = a.profile["id"]
                 call(a, "logout")
                 call(a, "login", {"profile": profile, "password": ""})

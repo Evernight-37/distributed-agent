@@ -236,17 +236,26 @@ DESKTOP_FIELDS = {
         "confirmation": _TEXT(120),
     },
     "employee-configure": {"id": _ID, **_AGENT_FIELDS},
+    "new-project": {"name": _TEXT(120), "server": _TEXT(2048), "node": _ID, "workspace_path": _TEXT(4096)},
     "project-agent-create": {
         "project": _ID,
         "node": _ID,
         **_AGENT_FIELDS,
-        "workspace_mode": {"type": "string", "enum": ["dedicated", "custom"]},
+        "workspace_mode": {"type": "string", "enum": ["shared", "dedicated", "custom"]},
         "workspace_path": _TEXT(4096),
     },
-    "project-agent-configure": {"project": _ID, "agent_id": _ID, **_AGENT_FIELDS},
+    "project-agent-configure": {
+        "project": _ID,
+        "agent_id": _ID,
+        **_AGENT_FIELDS,
+        "workspace_mode": {"type": "string", "enum": ["shared", "dedicated", "custom"]},
+        "workspace_path": _TEXT(4096),
+    },
     "project-agent-delete": {"project": _ID, "agent_id": _ID},
     "project-agent-models": {"project": _ID, "node": _ID, "command_id": _ID},
-    "workspace-configure": {"project": _ID, "node": _ID, "server": _TEXT(2048)},
+    "workspace-configure": {"project": _ID, "node": _ID, "server": _TEXT(2048), "workspace_path": _TEXT(4096)},
+    "workspace-command": {"command_id": _ID, "server": _TEXT(2048)},
+    "workspace-picker": {},
     "executor-save": {
         "models": {"type": "array"},
     },
@@ -397,6 +406,8 @@ DESKTOP_CONTROL = BoundaryContract(
             "update-status",
             "warm-idle-save",
             "workspace-configure",
+            "workspace-command",
+            "workspace-picker",
         }
     ),
     required_fields={
@@ -450,6 +461,7 @@ DESKTOP_CONTROL = BoundaryContract(
         "update-schedule-save": frozenset({"schedule"}),
         "warm-idle-save": frozenset({"seconds"}),
         "workspace-configure": frozenset({"project", "node"}),
+        "workspace-command": frozenset({"command_id"}),
     },
     field_schemas=DESKTOP_FIELDS,
 )

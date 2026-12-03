@@ -662,7 +662,8 @@ class WarmWorkerLifecycleTests(unittest.TestCase):
             ]
             turns = (
                 ("initial", "discuss", [], {"type": "readOnly"}),
-                ("approved", "discuss", ["full_access"], {"type": "dangerFullAccess"}),
+                ("native", "discuss", [], {"type": "readOnly"}),
+                ("obsolete-grant", "discuss", ["full_access"], None),
                 ("revoked", "discuss", [], {"type": "readOnly"}),
                 (
                     "strict",
@@ -674,8 +675,9 @@ class WarmWorkerLifecycleTests(unittest.TestCase):
             with (
                 patch.object(manager, "ensure_server", return_value=server),
                 patch.object(warm_worker, "cli_path", return_value="codex"),
-                patch.object(warm_worker, "codex_login_status", return_value={"logged_in": True}),
+                patch.object(warm_worker, "read_local_login", return_value=Mock(account_marker="local-account")),
                 patch.object(warm_worker, "effective_model", return_value="gpt-5.6-sol"),
+                patch.object(warm_worker.tempfile, "gettempdir", return_value=str(root / "temp")),
                 patch.object(
                     worker, "_check_strict_guard", side_effect=lambda guard: "Outside allowed files" if guard else None
                 ),
@@ -684,17 +686,36 @@ class WarmWorkerLifecycleTests(unittest.TestCase):
                 for job, stage, grants, sandbox in turns:
                     with self.subTest(job=job):
                         path = root / "jobs" / job
+                        native = job == "native"
+                        settings = dict(project)
+                        if native:
+                            workspace = root / "workspace"
+                            workspace.mkdir()
+                            settings["remote_path"] = str(workspace)
+                        elif job == "revoked":
+                            settings["effort"] = "default"
                         write_json(
                             path / "request.json",
                             {
-                                "project": {**project, "effort": "default"} if job == "revoked" else project,
-                                "prompt": json.dumps({"stage": stage, "objective": json.dumps({"grants": grants})}),
+                                "project": settings,
+                                "prompt": json.dumps(
+                                    {
+                                        "stage": stage,
+                                        "objective": json.dumps({"grants": grants}),
+                                        "codex_native_approvals": native,
+                                    }
+                                ),
                                 "managed_turn": True,
                                 "thread_id": thread,
+                                "codex_account": "local-account",
                                 "memory": {},
                                 "strict_guard": {"allowed_files": ["allowed.txt"]} if job == "strict" else None,
                             },
                         )
+                        if sandbox is None:
+                            with self.assertRaisesRegex(PermissionError, "approval for each operation"):
+                                manager.run_job(job)
+                            continue
                         server.event.side_effect = events
                         manager.run_job(job)
                         method, params, _ = server.call.call_args.args
@@ -704,7 +725,7 @@ class WarmWorkerLifecycleTests(unittest.TestCase):
                             self.assertNotIn("effort", params)
                         else:
                             self.assertEqual(params["effort"], "low")
-                        self.assertEqual(params["approvalPolicy"], "never")
+                        self.assertEqual(params["approvalPolicy"], "on-request" if native else "never")
                         self.assertEqual(params["outputSchema"], worker.reply_schema())
                         fields = params["outputSchema"]["properties"]
                         self.assertIn("work_proposal", fields)
@@ -787,7 +808,7 @@ class WarmWorkerLifecycleTests(unittest.TestCase):
             with (
                 patch.object(manager, "ensure_server", return_value=server),
                 patch.object(warm_worker, "cli_path", return_value="codex"),
-                patch.object(warm_worker, "codex_login_status", return_value={"logged_in": True}),
+                patch.object(warm_worker, "read_local_login", return_value=Mock(account_marker="local-account")),
                 patch.object(warm_worker, "effective_model", return_value="gpt-5.6-sol"),
             ):
                 started = time.monotonic()
@@ -860,7 +881,7 @@ class WarmWorkerLifecycleTests(unittest.TestCase):
             with (
                 patch.object(manager, "ensure_server", return_value=server),
                 patch.object(warm_worker, "cli_path", return_value="codex"),
-                patch.object(warm_worker, "codex_login_status", return_value={"logged_in": True}),
+                patch.object(warm_worker, "read_local_login", return_value=Mock(account_marker="local-account")),
                 patch.object(warm_worker, "effective_model", return_value="gpt-5.6-sol"),
             ):
                 manager.run_job("job")

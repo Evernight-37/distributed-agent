@@ -180,7 +180,10 @@ function newProject() {
       (s) => s.hosted_by_me === true,
     );
     if (!services.some((s) => s.server === local))
-      services.unshift({ server: local });
+      services.unshift({
+        server: local,
+        workspace_capable: !!S.dash.local_node,
+      });
     const service = field(
       b,
       t("项目所在的协作服务", "Collaboration service"),
@@ -192,24 +195,94 @@ function newProject() {
           : serviceName(s.server),
       ]),
     );
-    a.append(
-      button(t("取消", "Cancel"), closeModal),
-      button(
-        t("创建并进入", "Create and open"),
-        async () => {
-          if (!name.value.trim())
-            throw Error(t("请填写项目名称", "Enter a project name."));
-          const r = await api("new-project", {
-            name: name.value.trim(),
-            server: service.value,
-          });
-          closeModal();
-          S.dash = await api("dashboard");
-          await openProject(r.id || r.project?.id);
-        },
-        "primary",
-      ),
+    const workspace = el("div");
+    b.append(workspace);
+    const needsFolder = () =>
+      !!services.find((item) => item.server === service.value)
+        ?.workspace_capable;
+    let device, folder;
+    const create = button(
+      t("创建并进入", "Create and open"),
+      async () => {
+        if (!name.value.trim())
+          throw Error(t("请填写项目名称", "Enter a project name."));
+        const fields = { name: name.value.trim(), server: service.value };
+        if (needsFolder()) {
+          if (!device?.value || !folder?.input.value.trim())
+            throw Error(
+              t(
+                "请选择执行机器并填写绝对路径。",
+                "Select a device and enter an absolute path.",
+              ),
+            );
+          fields.node = device.value;
+          fields.workspace_path = folder.input.value.trim();
+        }
+        const r = await api("new-project", fields);
+        closeModal();
+        S.dash = await api("dashboard");
+        await openProject(r.id || r.project?.id);
+        if (["queued", "claimed"].includes(r.workspace_command?.state))
+          notify(
+            t(
+              "等待执行机器确认目录。",
+              "Waiting for the device to confirm the folder.",
+            ),
+          );
+      },
+      "primary",
     );
+    a.append(button(t("取消", "Cancel"), closeModal), create);
+    function syncCreate() {
+      create.disabled =
+        !name.value.trim() ||
+        (needsFolder() && (!device?.value || !folder?.input.value.trim()));
+    }
+    function renderWorkspace() {
+      workspace.replaceChildren();
+      device = folder = undefined;
+      if (needsFolder()) {
+        const devices = projectWorkspaceDevices(service.value);
+        if (
+          service.value === local &&
+          S.dash.local_node &&
+          !devices.some((item) => (item.node || item.id) === S.dash.local_node)
+        )
+          devices.unshift({
+            node: S.dash.local_node,
+            name: t("这台机器", "This computer"),
+            local: true,
+          });
+        if (!devices.length) {
+          note(
+            workspace,
+            t(
+              "请先将一台机器接入该协作服务。",
+              "Connect a device to this collaboration service first.",
+            ),
+          );
+        } else {
+          device = field(
+            workspace,
+            t("执行机器", "Device"),
+            devices.length === 1 ? devices[0].node || devices[0].id : "",
+            projectWorkspaceDeviceOptions(devices),
+          );
+          const selected = () =>
+            devices.find((item) => (item.node || item.id) === device.value);
+          folder = projectWorkspacePathField(workspace, selected, syncCreate);
+          device.onchange = () => {
+            folder.input.value = "";
+            folder.choose.hidden = !selected()?.local;
+            syncCreate();
+          };
+        }
+      }
+      syncCreate();
+    }
+    name.oninput = syncCreate;
+    service.onchange = renderWorkspace;
+    renderWorkspace();
   });
 }
 function joinProject() {

@@ -95,6 +95,8 @@ class Store:
             or request.get("scope") not in (None, "full_access")
         ):
             return
+        if db.execute("SELECT 1 FROM agents WHERE id=? AND executor='codex'", (agent["id"],)).fetchone():
+            return
         reason = request["reason"].strip()[:12000]
         owner = agent["owner_id"]
         if not db.execute("SELECT 1 FROM project_users WHERE project_id=? AND user_id=?", (project, owner)).fetchone():
@@ -130,6 +132,10 @@ class Store:
             if db is None:
                 connection.execute("BEGIN IMMEDIATE")
             self.require_member(connection, project, user)
+            from agent_harness.native_approvals import APPROVAL_PREFIX, owner_decide
+
+            if isinstance(request_id, str) and request_id.startswith(APPROVAL_PREFIX):
+                return owner_decide(self, connection, user, project, request_id, approve)
             request = connection.execute(
                 "SELECT * FROM permission_requests WHERE id=? AND project_id=?", (request_id, project)
             ).fetchone()
@@ -149,6 +155,8 @@ class Store:
             ):
                 raise PermissionError("此 Agent 的执行机器已变更")
             if approve:
+                if agent["executor"] == "codex":
+                    raise ValueError("Codex 需要从当前操作发起新的审批")
                 if not agent["enabled"]:
                     raise ValueError("只能批准已启用的 Agent 续跑")
                 source = db.execute(
@@ -555,22 +563,26 @@ class Store:
         self.require_member(db, row["project_id"], user)
         return dict(row)
 
-    def project_create(self, user, name):
+    def project_create(self, user, name, *, project=None, setup=None):
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120:
             raise ValueError("项目名称不能为空，最多 120 字符")
         with self.connect() as db:
             host = db.execute("SELECT owner_account_id FROM service_host WHERE id=1").fetchone()
             if not host or host["owner_account_id"] != user:
                 raise PermissionError("只有这台协作服务所属账户可以在此创建项目")
-            project = uid("project")
+            project = project or uid("project")
             db.execute(
                 "INSERT INTO projects(id,name,owner_id) VALUES(?,?,?)",
                 (project, name.strip(), user),
             )
             db.execute("INSERT INTO project_users VALUES(?,?)", (project, user))
+            workspace_command = setup(db) if setup is not None else None
             self.emit_project_event(db, project, "project")
             self.log(db, user, "project_create", {"project": project})
-            return {"id": project, "name": name.strip()}
+            result = {"id": project, "name": name.strip()}
+            if workspace_command is not None:
+                result["workspace_command"] = workspace_command
+            return result
 
     def invite(self, user, project):
         token = secrets.token_urlsafe(24)
@@ -1178,6 +1190,13 @@ class Store:
                 else:
                     pending = True
                     db.execute("UPDATE tasks SET cancel_requested=1 WHERE id=?", (task_id,))
+                closed = db.execute(
+                    "UPDATE native_approvals SET state='cancelled',decided_at=? "
+                    "WHERE source_task_id=? AND state='pending' RETURNING owner_id",
+                    (time.time(), task_id),
+                ).fetchall()
+                if closed:
+                    self.emit_account_event(db, {row["owner_id"] for row in closed}, "permission", project)
                 self.log(db, user, "task_cancel", {"task": task_id})
                 self.emit_task_event(db, task, "task")
             return {"id": task_id, "state": state, "cancel_requested": pending and state in ACTIVE_TASK_STATES}
@@ -1420,17 +1439,23 @@ class Store:
                     r["id"]: {
                         "id": r["id"],
                         "agent_id": r["agent_id"],
-                        "state": r["state"],
+                        "state": "cancelled" if r["executor"] == "codex" and r["state"] == "pending" else r["state"],
                         "reason": r["reason"],
                         "task_id": r["continuation_task_id"],
                     }
                     for r in db.execute(
-                        "SELECT * FROM permission_requests WHERE project_id=? AND owner_id=?", (project, user)
+                        "SELECT r.*,a.executor FROM permission_requests r LEFT JOIN agents a ON a.id=r.agent_id "
+                        "WHERE r.project_id=? AND r.owner_id=?",
+                        (project, user),
                     )
                 }
                 if delegate is None
                 else {}
             )
+            if delegate is None:
+                from agent_harness.native_approvals import owner_view
+
+                permission_requests.update({row["id"]: row for row in owner_view(db, user, project)})
             people = [
                 dict(x)
                 for x in db.execute(

@@ -376,6 +376,17 @@ class AppBridge:
             timeout,
         )
         features = set(challenge.get("features", []))
+        owner_body = (payload or {}).get("envelope", {}).get("body", {}) if operation == "owner-command" else {}
+        if "project_workspace_v1" not in features and (
+            (operation == "create-project" and "workspace" in (payload or {}))
+            or (operation == "owner-command" and owner_body.get("action") == "workspace-set")
+            or (
+                operation == "owner-command"
+                and owner_body.get("action") == "project-agent-configure"
+                and "workspace_mode" in (owner_body.get("data") or {})
+            )
+        ):
+            raise RuntimeError("协作服务尚不支持此工作目录操作。请升级托管端和执行机器。")
         if (
             operation.startswith("attachment-") or (payload or {}).get("attachment_ids")
         ) and "chat_attachments_v1" not in features:
@@ -415,7 +426,7 @@ class AppBridge:
             },
         )
         result = self._post(server, {"action": "rpc", "envelope": envelope}, timeout)
-        if operation == "project" and isinstance(result, dict):
+        if operation in {"project", "dashboard"} and isinstance(result, dict):
             result["capabilities"] = sorted(features)
         return result
 
@@ -1411,12 +1422,14 @@ class AppBridge:
             }
         result["unavailable_services"] = unavailable + [server for server, _ in denied]
         result["primary_server"] = self.profile["server"]
+        result["local_node"] = self.profile.get("node")
         result["services"] = [
             {
                 "server": server,
                 "primary": server == self.profile["server"],
                 "attached": server in self._attached_services(),
                 "hosted_by_me": hosting.get(server, False),
+                "workspace_capable": "project_workspace_v1" in fetched.get(server, {}).get("capabilities", []),
             }
             for server in listed
         ]

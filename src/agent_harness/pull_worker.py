@@ -26,6 +26,7 @@ from agent_harness.common import (
 from agent_harness.protocol import ensure_hub_compatible
 from agent_harness.release_info import version_path
 from agent_harness.broker_transport import broker_opener
+from agent_harness import codex_approvals, executors
 from agent_harness.execution_approvals import execution_digest, valid_execution_digest
 from agent_harness.health import HealthCode, component, report
 from agent_harness.usage import execution_telemetry
@@ -69,6 +70,7 @@ def deploy_runtime(root, source_root=None):
             "jobrunner.py",
             "warm_worker.py",
             "appserver_client.py",
+            "codex_approvals.py",
             "release_info.py",
             "VERSION",
         ):
@@ -472,6 +474,8 @@ class Connector:
                 )
             }
             item["name"] = binding.get("name", binding["backend_project"])
+            if executor := executors.model_kind(self.root, binding["model"]):
+                item["executor"] = executor
             item["templates"] = list(
                 read_json(
                     self.root / "projects" / binding["backend_project"] / "execution_templates.json",
@@ -800,6 +804,52 @@ class Connector:
                     result = {key: value for key, value in result.items() if key != "delivery"}
             write_json(result_path, result)
 
+    def _service_codex_approvals(self, receipt, cancelled):
+        job = receipt["job"]
+        if not receipt.get("codex_native_approvals") or job["kind"] != "task":
+            return
+        directory = self._project_tool_directory(receipt)
+        if directory is None:
+            return
+        for path in directory.glob("native-approval-*.json"):
+            match = codex_approvals.REQUEST_FILE.fullmatch(path.name)
+            if match is None or path.is_symlink():
+                continue
+            token = match[1]
+            result_path = directory / codex_approvals.RESULT_FILE.format(token)
+            cancel_marker = directory / codex_approvals.CANCEL_FILE.format(token)
+            if result_path.exists() or result_path.is_symlink():
+                continue
+            operation, error = self._read_project_tool_action(path)
+            if error:
+                continue
+            try:
+                digest = codex_approvals.operation_digest(operation)
+            except (TypeError, ValueError):
+                continue
+            cancelling = cancelled or cancel_marker.exists()
+            try:
+                result = self.transport(
+                    self.config,
+                    "native-approval",
+                    {
+                        "job_id": job.get("job_id", job.get("id")),
+                        "lease_id": job["lease_id"],
+                        "approval_id": token,
+                        "operation": operation,
+                        **({"cancel": True} if cancelling else {}),
+                    },
+                )
+            except (OSError, TimeoutError, urllib.error.URLError):
+                continue
+            except ValueError:
+                result = {"decision": "cancelled"}
+            decision = result.get("decision") if isinstance(result, dict) else None
+            if cancelling:
+                decision = "cancelled"
+            if decision in {"approved", "denied", "cancelled"}:
+                write_json(result_path, {"decision": decision, "digest": digest})
+
     @staticmethod
     def _finalize_project_delivery(receipt, cancelled):
         result = receipt["result"]
@@ -844,6 +894,7 @@ class Connector:
         project_file_delivery=False,
         *,
         project_archived=False,
+        codex_native_approvals=False,
     ):
         job = receipt["job"]
         request = job["request"]
@@ -891,6 +942,8 @@ class Connector:
                     ):
                         raise ValueError("Assignment identity does not match its local binding")
                     if "full_access" in (context.get("grants") or []):
+                        if executors.model_kind(self.root, binding["model"]) == executors.CODEX:
+                            raise PermissionError("Codex requires approval for each operation")
                         approval = context.get("permission_request_id")
                         continuation = context.get("approved_continuation")
                         if (
@@ -906,6 +959,9 @@ class Connector:
                     receipt["phase"] = "launching"
                     receipt["project_tools"] = bool(project_tools)
                     receipt["project_file_delivery"] = bool(project_tools and project_file_delivery)
+                    receipt["codex_native_approvals"] = bool(
+                        codex_native_approvals and executors.model_kind(self.root, binding["model"]) == executors.CODEX
+                    )
                     write_json(path, receipt)
                     contract = {
                         "stage": stage,
@@ -915,6 +971,7 @@ class Connector:
                         "validation": request.get("validation", ""),
                         "project_tools": bool(project_tools),
                         "project_file_delivery": receipt["project_file_delivery"],
+                        "codex_native_approvals": receipt["codex_native_approvals"],
                     }
                     try:
                         self.executor(
@@ -1009,6 +1066,10 @@ class Connector:
                     }
                 )
                 receipt["phase"] = "terminal" if result.get("status") in TERMINAL else "running"
+                if not execution:
+                    self._service_codex_approvals(
+                        receipt, cancelled or project_archived or receipt["phase"] == "terminal"
+                    )
                 receipt["result"] = {
                     k: result[k]
                     for k in (
@@ -1055,7 +1116,7 @@ class Connector:
         # leave a model waiting for its Hub result for the full poll interval.
         active_tools = any(
             (row := read_json(path, {})).get("phase") == "running"
-            and row.get("project_tools")
+            and (row.get("project_tools") or row.get("codex_native_approvals"))
             and (row.get("job") or {}).get("kind") == "task"
             for path in (self.root / "pull-receipts").glob("*.json")
         )
@@ -1126,6 +1187,7 @@ class Connector:
                         project_tools="project_action_tools_v1" in features,
                         project_file_delivery="project_file_delivery_v1" in features,
                         project_archived=job.get("project_id") in archived_projects,
+                        codex_native_approvals=codex_approvals.FEATURE in features,
                     )
                 if receipt["phase"] in {"terminal", "waiting_attachment_approval"}:
                     from agent_harness.agent_attachments import prepare_reply

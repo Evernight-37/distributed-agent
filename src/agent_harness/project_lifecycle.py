@@ -14,6 +14,7 @@ PROJECT_TABLES = (
     "attachment_approvals",
     "execution_approval_decisions",
     "permission_requests",
+    "native_approvals",
     "attachments",
     "tasks",
     "executions",
@@ -44,6 +45,12 @@ class ProjectLifecycle:
                 if archived != archive:
                     row["archived_at"] = time.time() if archive else None
                     db.execute("UPDATE projects SET archived_at=? WHERE id=?", (row["archived_at"], project))
+                    if archive:
+                        db.execute(
+                            "UPDATE native_approvals SET state='cancelled',decided_at=? "
+                            "WHERE project_id=? AND state='pending'",
+                            (row["archived_at"], project),
+                        )
                     self.store.emit_project_event(db, project, "project")
                     self.store.log(db, user, "project_" + action, {"project": project})
                 return {"archived_at": row["archived_at"]}

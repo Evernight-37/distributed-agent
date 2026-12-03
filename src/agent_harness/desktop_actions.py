@@ -21,6 +21,37 @@ from agent_harness.desktop_runtime import web_assets
 from agent_harness.pull_worker import validate_server
 
 
+def sealed_workspace(bridge, node, project, identity, path, server):
+    from agent_harness import sealing
+
+    if not isinstance(path, str) or not path.strip() or len(path) > 4096 or "\0" in path:
+        raise ValueError("请输入执行机器上的绝对路径")
+    if node == bridge.profile["node"] and server not in bridge._attached_services():
+        raise ValueError("请先把本机接收端接入该项目的协作服务")
+    public = bridge._device_sealing_key(node, server)
+    if not public:
+        raise ValueError("请先将执行机器上线以获取目录加密密钥")
+    return sealing.seal(public, {"path": path.strip()}, {"target": node, "id": identity, "project": project})
+
+
+def workspace_command(bridge, node, project, path, server):
+    command_id = "command-" + secrets.token_hex(16)
+    return sign_envelope(
+        bridge.identity,
+        {
+            "domain": "harness-owner-command-v1",
+            "account_id": bridge.identity["account_id"],
+            "target": node,
+            "id": command_id,
+            "action": "workspace-set",
+            "data": {
+                "project_id": project,
+                "sealed_workspace": sealed_workspace(bridge, node, project, command_id, path, server),
+            },
+        },
+    )
+
+
 def hosting_url(root):
     """The HTTPS address this machine publishes for its own team service.
 
@@ -311,6 +342,8 @@ class DesktopOwnerActions:
             "project-agent-delete",
             "project-agent-models",
             "workspace-configure",
+            "workspace-command",
+            "workspace-picker",
             "attachment-save",
         }
     )
@@ -389,23 +422,6 @@ class DesktopOwnerActions:
                 if node == bridge.profile["node"] and server not in bridge._attached_services():
                     raise ValueError("请先把本机接收端接入该项目的协作服务")
                 payload["id"] = "project-agent-" + secrets.token_hex(16)
-                mode = data.get("workspace_mode")
-                if mode:
-                    payload["workspace_mode"] = mode
-                if mode == "custom":
-                    from agent_harness import sealing
-
-                    path = data.get("workspace_path")
-                    if not path or not path.strip():
-                        raise ValueError("请输入执行机器上的绝对路径")
-                    public = bridge._device_sealing_key(node, server)
-                    if not public:
-                        raise ValueError("请先将执行机器上线以获取目录加密密钥")
-                    payload["sealed_workspace"] = sealing.seal(
-                        public, {"path": path}, {"target": node, "id": payload["id"], "project": project}
-                    )
-                elif "workspace_path" in data:
-                    raise ValueError("请先选择自定义工作目录")
             else:
                 view = bridge._rpc("project", {"project": project}, server=server)
                 member = next((agent for agent in view.get("members", []) if agent["id"] == data["agent_id"]), None)
@@ -414,6 +430,21 @@ class DesktopOwnerActions:
                 node = member["node"]
                 payload.update(agent_id=member["id"], backend_project=member["backend_project"])
             if action != "project-agent-delete":
+                mode = data.get("workspace_mode")
+                # An omitted create mode is the existing share-directory wire format.
+                if mode and (action != "project-agent-create" or mode != "shared"):
+                    payload["workspace_mode"] = mode
+                if mode == "custom":
+                    payload["sealed_workspace"] = sealed_workspace(
+                        bridge,
+                        node,
+                        project,
+                        payload.get("id") or payload["agent_id"],
+                        data.get("workspace_path"),
+                        server,
+                    )
+                elif "workspace_path" in data:
+                    raise ValueError("请先选择自定义工作目录")
                 payload.update(
                     name=data["name"], settings=self._agent_settings(data, local_model=node == bridge.profile["node"])
                 )
@@ -457,8 +488,24 @@ class DesktopOwnerActions:
                 {"id": data["id"], "project_id": data["project"]},
                 employee["server"],
             )
+        if action == "workspace-command":
+            server = data.get("server") or bridge.profile["server"]
+            if server not in bridge._services():
+                raise ValueError("未知服务")
+            return bridge._rpc("workspace-command-status", {"id": data["command_id"]}, server=server)
+        if action == "workspace-picker":
+            if not bridge.window:
+                raise RuntimeError("文件夹选择器尚未就绪")
+            import webview
+
+            chosen = bridge.window.create_file_dialog(webview.FileDialog.FOLDER)
+            return {"path": chosen[0] if isinstance(chosen, (list, tuple)) and chosen else chosen or None}
         if action == "workspace-configure":
             server = bridge.project_servers.get(data["project"], data.get("server") or bridge.profile["server"])
+            if "workspace_path" in data:
+                envelope = workspace_command(bridge, data["node"], data["project"], data["workspace_path"], server)
+                command = bridge._rpc("owner-command", {"envelope": envelope}, server=server)
+                return {"configured": False, "pending": True, "command": command}
             if data["node"] != bridge.profile["node"]:
                 command = bridge._owner(
                     "workspace-default",
@@ -779,14 +826,22 @@ class DesktopProjectActions:
                 bridge._enable_local_host()
             if server not in bridge._services():
                 raise ValueError("请先加入该协作服务")
-            owned = next(
-                (item.get("hosted_by_me") for item in bridge._dashboard()["services"] if item["server"] == server),
-                False,
+            service = next(
+                (item for item in bridge._dashboard()["services"] if item["server"] == server),
+                {},
             )
-            if not owned:
+            if not service.get("hosted_by_me"):
                 raise PermissionError("只能在自己账户名下的协作服务创建项目")
+            if service.get("workspace_capable") and not (data.get("node") and data.get("workspace_path")):
+                raise ValueError("请选择执行机器和项目工作目录")
             bridge._activate_service(server)
-            result = bridge._rpc("create-project", {"name": data["name"]}, server=server)
+            payload = {"name": data["name"]}
+            if "node" in data or "workspace_path" in data:
+                project = "project-" + secrets.token_hex(16)
+                payload["workspace"] = workspace_command(
+                    bridge, data.get("node"), project, data.get("workspace_path"), server
+                )
+            result = bridge._rpc("create-project", payload, server=server)
             bridge.project_servers[result["id"]] = server
             return dict(result, server=server)
         if action == "join-project":

@@ -29,6 +29,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from agent_harness.common import PROXY_ENV_KEYS, read_json, write_json
@@ -41,7 +43,9 @@ KINDS = (CODEX, DSH)
 # from the shipped template on first use, so no user setup is required.
 DSH_PROFILE = "headless"
 DSH_PROVIDER = "deepseek-official"
+DSH_ACCOUNT_PROVIDER = "deepseek-account"
 DSH_MODEL = "deepseek-flash"
+_DSH_ACCOUNT_RECORD = re.compile(rb"(?m)^\s*['\"]?deepseek-account-platform/default['\"]?\s*:")
 
 # A machine runs whichever CLIs its owner installed, and the model decides which
 # one executes a turn. Neither CLI can enumerate its models offline (Codex's come
@@ -420,6 +424,12 @@ def child_environment(root, stage=None, full_access=False, network=None, kind=No
     if proxy is not None:
         env = apply_local_proxy(env, proxy)
     env.update(environment(root, stage, full_access, kind))
+    if kind == DSH:
+        home = root.resolve() / "executor-state" / "dsh"
+        if home.resolve() != home:
+            raise ValueError("DeepSeek Harness session storage cannot point outside its receiver directory")
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env["DSH_HOME"] = str(home)
     return env
 
 
@@ -486,8 +496,57 @@ def reasoning_effort(effort):
     return EFFORT_MAP.get(effort if isinstance(effort, str) else "", None)
 
 
+def dsh_credential_source():
+    from agent_harness.dsh_mcp import home
+
+    return home() / ".credentials.yaml"
+
+
+def _dsh_credential_document():
+    try:
+        with dsh_credential_source().open("rb") as source:
+            contents = source.read(1024 * 1024 + 1)
+    except FileNotFoundError:
+        return b""
+    if len(contents) > 1024 * 1024:
+        raise ValueError("The local DeepSeek Harness credential file is too large")
+    return contents
+
+
+def _dsh_provider(root, contents):
+    if provider := settings(root).get("provider"):
+        return provider
+    return DSH_ACCOUNT_PROVIDER if _DSH_ACCOUNT_RECORD.search(contents) else DSH_PROVIDER
+
+
 def dsh_provider(root):
-    return settings(root).get("provider") or DSH_PROVIDER
+    return _dsh_provider(root, _dsh_credential_document())
+
+
+@contextmanager
+def dsh_local_auth(root):
+    """Give the native DSH store a turn-local snapshot so it cannot change the personal credential file."""
+    contents = _dsh_credential_document()
+    provider = _dsh_provider(root, contents)
+    if not contents:
+        yield provider, None
+        return
+    with tempfile.TemporaryDirectory(prefix="foolship-dsh-auth-") as directory:
+        path = Path(directory) / ".credentials.yaml"
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as snapshot:
+            snapshot.write(contents)
+        yield provider, path
+
+
+def dsh_auth_patch(provider, credential_path):
+    credentials = {"id": "credentials", "disabled": False}
+    if credential_path is not None:
+        credentials["config"] = {"path": str(credential_path), "watch": False}
+    patch = [credentials]
+    if provider == DSH_ACCOUNT_PROVIDER:
+        patch.extend([{"id": "authorization", "disabled": False}, {"id": "deepseek-account", "disabled": False}])
+    return patch
 
 
 def effective_request(root, project, kind=None):
@@ -499,7 +558,7 @@ def effective_request(root, project, kind=None):
     return model, None if effort == "default" else effort
 
 
-def _dsh_patch(root, model, effort=None, scratch=None, full_access=False):
+def _dsh_patch(root, model, effort=None, scratch=None, full_access=False, *, auth=None):
     """The loader patch that pins DSH to this turn's model and permissions.
 
     Every entry replaces its config wholesale, so the permission presets are
@@ -509,7 +568,8 @@ def _dsh_patch(root, model, effort=None, scratch=None, full_access=False):
     The collaboration MCP entry needs no handling here: it lives in the desktop
     profile's layer, and this one-shot turn runs the ``headless`` profile.
     """
-    selection = {"provider": dsh_provider(root), "model": model}
+    provider, credentials = auth if auth is not None else (dsh_provider(root), None)
+    selection = {"provider": provider, "model": model}
     # Present only when the worker staged it: an in-process tool that writes the
     # structured reply, so the turn never depends on parsing model prose.
     plugin = Path(scratch) / "foolship_reply.js" if scratch is not None else None
@@ -530,8 +590,7 @@ def _dsh_patch(root, model, effort=None, scratch=None, full_access=False):
                     }
                 },
             },
-            # Let a key stored by the DeepSeek Harness Models page reach headless runs.
-            {"id": "credentials", "disabled": False},
+            *dsh_auth_patch(provider, credentials),
             # The deployment default mode is a config row, not an environment
             # variable: the shell environment DSH builds for tool calls can drop
             # inherited values, so the policy has to be stated here. Omitting
@@ -623,7 +682,7 @@ def codex_command(exe, project, thread_id, managed=False, schema_path=None, *, p
     return args + ["-"]
 
 
-def dsh_command(root, exe, project, thread_id, scratch):
+def dsh_command(root, exe, project, thread_id, scratch, *, auth=None):
     """DSH one-shot invocation that reads the task from stdin."""
     model, effort = effective_request(root, project, DSH)
     full_access = bool(project.get("_full_access"))
@@ -632,7 +691,7 @@ def dsh_command(root, exe, project, thread_id, scratch):
     patch_path = scratch / "dsh-patch.json"
     write_json(
         patch_path,
-        _dsh_patch(root, model, effort, scratch, full_access),
+        _dsh_patch(root, model, effort, scratch, full_access, auth=auth),
     )
     args = [exe, "--profile", DSH_PROFILE, "--patch", str(patch_path), "--json"]
     # A resumed session's saved permissions outrank the deployment defaults.
@@ -645,11 +704,21 @@ def dsh_command(root, exe, project, thread_id, scratch):
 
 
 def command(
-    root, exe, project, thread_id, scratch=None, managed=False, schema_path=None, kind=None, *, project_tools=False
+    root,
+    exe,
+    project,
+    thread_id,
+    scratch=None,
+    managed=False,
+    schema_path=None,
+    kind=None,
+    *,
+    project_tools=False,
+    dsh_auth=None,
 ):
     """Build one turn's argv for the executor that model needs."""
     if (kind or selected(root)) == DSH:
-        return dsh_command(root, exe, project, thread_id, scratch)
+        return dsh_command(root, exe, project, thread_id, scratch, auth=dsh_auth)
     return codex_command(
         exe, project, thread_id, managed, schema_path, project_tool_path=scratch if project_tools else None
     )
@@ -689,7 +758,7 @@ def normalize(kind, event):
     return []
 
 
-def effective_model(kind, thread_id, since=None):
+def effective_model(kind, thread_id, since=None, *, home=None):
     """Read back the model the provider actually used, when it records one."""
     if kind != CODEX or not thread_id:
         # DSH records no per-turn model in a form this application can verify.
@@ -698,7 +767,7 @@ def effective_model(kind, thread_id, since=None):
 
     from agent_harness.common import events, tail
 
-    home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex")))
+    home = Path(home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     for session in (home / "sessions").rglob("*" + thread_id + "*.jsonl"):
         model = None
         for event in events(tail(session, 2 * 1024 * 1024)):
@@ -720,6 +789,8 @@ def explain_failure(text):
     lowered = (text or "").lower()
     if "unsupported_reasoning_effort" in lowered or "does not support reasoning effort" in lowered:
         return "所选模型不支持这个思考强度。请在项目 Agent 设置里选择该设备支持的档位，或使用执行器默认值。"
+    if "account_sign_in_required" in lowered or "sign in to deepseek to use the account provider" in lowered:
+        return "DeepSeek 账户授权不可用。请在执行机器的 DeepSeek Harness 里登录后重试。"
     if "missing_credential" in lowered or "no api key" in lowered:
         return (
             "DeepSeek Harness 没有可用的 API Key：请在 DeepSeek Harness 的 Models 页面保存密钥，"

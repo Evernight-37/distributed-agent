@@ -287,7 +287,14 @@ class DshWorkerTurnTests(unittest.TestCase):
         write_json(self.root / "executor.json", {"executor": "dsh", "cli_paths": {"dsh": str(self.launcher)}})
         self._old_root = worker.ROOT
         worker.ROOT = self.root
-        patcher = mock.patch.dict(os.environ, {"FAKE_DSH_RECORD": str(self.record), "FAKE_DSH_MODE": "ok"})
+        patcher = mock.patch.dict(
+            os.environ,
+            {
+                "DSH_HOME": str(Path(self._temp.name) / "personal-dsh"),
+                "FAKE_DSH_RECORD": str(self.record),
+                "FAKE_DSH_MODE": "ok",
+            },
+        )
         patcher.start()
         self.addCleanup(self._restore)
         self.addCleanup(patcher.stop)
@@ -441,18 +448,19 @@ class DshWorkerTurnTests(unittest.TestCase):
         project = worker.project_dir("demo")
         write_json(project / "project.json", {**self._project(), "effort": "default", "model_config_version": 2})
         write_json(project / "session.json", {"thread_id": "legacy-session"})
-        write_json(project / "channels" / "group-dsh.json", {"thread_id": "explicit-session"})
+        write_json(project / "channels" / "group-dsh-isolated.json", {"thread_id": "explicit-session"})
         with (
             mock.patch.object(worker, "launch_supervisor", return_value=123),
             mock.patch.object(worker, "process_stamp", return_value=1),
         ):
             worker.rpc({"action": "start", "project": "demo", "job": "default-first", "prompt": self._contract()})
             first = read_json(worker.job_dir("default-first") / "request.json")
-            self.assertEqual(first["session_file"], "session-dsh-default.json")
+            self.assertEqual(first["session_file"], "session-dsh-isolated-default.json")
             self.assertIsNone(first["thread_id"])
             write_json(project / "active.json", None)
 
             write_json(project / "channels" / "group-dsh-default.json", {"thread_id": "default-session"})
+            write_json(project / "channels" / "group-dsh-isolated-default.json", {"thread_id": "isolated-session"})
             worker.rpc(
                 {
                     "action": "start",
@@ -463,8 +471,23 @@ class DshWorkerTurnTests(unittest.TestCase):
                 }
             )
             next_turn = read_json(worker.job_dir("default-next") / "request.json")
-            self.assertEqual(next_turn["session_file"], "channels/group-dsh-default.json")
-            self.assertEqual(next_turn["thread_id"], "default-session")
+            self.assertEqual(next_turn["session_file"], "channels/group-dsh-isolated-default.json")
+            self.assertEqual(next_turn["thread_id"], "isolated-session")
+
+            write_json(project / "active.json", None)
+            write_json(project / "project.json", {**read_json(project / "project.json"), "workspace_revision": 1})
+            worker.rpc(
+                {
+                    "action": "start",
+                    "project": "demo",
+                    "job": "changed-workspace",
+                    "prompt": self._contract(),
+                    "session_channel": "group",
+                }
+            )
+            changed = read_json(worker.job_dir("changed-workspace") / "request.json")
+            self.assertEqual(changed["session_file"], "channels/group-dsh-isolated-default-w1.json")
+            self.assertIsNone(changed["thread_id"])
 
     def test_dsh_resume_applies_grant_and_revocation_to_the_same_session(self):
         thread_id = None

@@ -55,6 +55,64 @@ const desktopMessages = new Map([
   ],
   ["项目工作目录配置失败", "Could not configure the project working folder."],
   [
+    "请输入执行机器上的绝对路径",
+    "Enter an absolute path on the execution device.",
+  ],
+  [
+    "请输入执行机器上已有目录的绝对路径",
+    "Enter the absolute path of an existing folder on the device.",
+  ],
+  [
+    "执行机器上找不到指定的绝对目录",
+    "The execution device could not find that folder.",
+  ],
+  [
+    "请选择根目录下的项目目录",
+    "Choose a project folder below the root directory.",
+  ],
+  ["请先选择自定义工作目录", "Choose a custom working directory first."],
+  [
+    "请先将执行机器上线以获取目录加密密钥",
+    "Bring the execution device online before setting its folder.",
+  ],
+  [
+    "该目录已绑定为 Agent 专用目录",
+    "The folder is already assigned to an individual agent.",
+  ],
+  [
+    "该目录已绑定为项目共享目录",
+    "The folder is already the default for a project.",
+  ],
+  [
+    "工作目录正在等待设备确认",
+    "The working folder is awaiting device confirmation.",
+  ],
+  [
+    "此设备还有待确认的项目目录或 Agent 配置",
+    "The device has a pending folder or agent change.",
+  ],
+  [
+    "执行设备已撤销关联",
+    "The execution device has been disconnected from the account.",
+  ],
+  [
+    "无效的新项目工作目录配置",
+    "The new project's working folder configuration is invalid.",
+  ],
+  ["无效的加密工作目录", "The encrypted working folder is invalid."],
+  [
+    "执行机器缺少目录解密密钥",
+    "The execution device is missing the folder decryption key.",
+  ],
+  [
+    "设备报告的项目目录配置无效",
+    "The device reported an invalid project folder configuration.",
+  ],
+  [
+    "找不到继承项目目录的 Agent 配置",
+    "An agent that inherits the project folder could not be found on the device.",
+  ],
+  [
     "找不到等待批准的本机执行任务",
     "No local execution awaiting approval was found.",
   ],

@@ -37,14 +37,10 @@ class WarmWorkerAuthTests(unittest.TestCase):
             )
             manager = warm_worker.WarmManager("project")
             with (
-                patch.object(warm_worker, "cli_path", return_value="codex.exe"),
                 patch.object(
                     warm_worker,
-                    "codex_login_status",
-                    return_value={
-                        "logged_in": False,
-                        "login_error": "Codex CLI 尚未登录",
-                    },
+                    "read_local_login",
+                    side_effect=RuntimeError("Codex CLI 尚未登录"),
                 ),
                 patch.object(manager, "ensure_server") as start,
             ):

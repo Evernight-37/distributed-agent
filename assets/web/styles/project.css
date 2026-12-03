@@ -290,6 +290,23 @@
   font-size: 12px;
 }
 
+.project-permission-details {
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+}
+
+.project-permission-details dt {
+  margin-top: 6px;
+  font-weight: 600;
+}
+
+.project-permission-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .project-workspace .project-work-card {
   gap: 7px;
   border-color: var(--project-edge);

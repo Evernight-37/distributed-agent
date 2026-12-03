@@ -13,7 +13,13 @@ from agent_harness.account_identity import (
     canonical,
 )
 from agent_harness.collaboration_store import account_display_name, digest
-from agent_harness.owner_backend import OwnerBackend, PROJECT_AGENT_ACTIONS, PROJECT_AGENT_SETTINGS, execution_project
+from agent_harness.owner_backend import (
+    OwnerBackend,
+    PROJECT_AGENT_ACTIONS,
+    PROJECT_AGENT_SETTINGS,
+    WORKSPACE_ACTIONS,
+    execution_project,
+)
 from agent_harness.protocol import hub_advertisement
 from agent_harness.hub_api import HubAccountAPI
 from agent_harness.health import HealthCode, safe_message
@@ -126,6 +132,7 @@ class AccountBackend:
                     "project_memory_review_v1",
                     "project_model_capabilities_v1",
                     "agent_workspace_v1",
+                    "project_workspace_v1",
                     "anchored_reply_draft",
                     "conversation_privacy_v2",
                     "service_host_owner_v1",
@@ -405,6 +412,7 @@ class AccountBackend:
         workspace_modes = {}
         applied = {}
         pending = {}
+        workspace_commands = {}
         for row in db.execute(
             "SELECT id,node,owner_id,state,envelope,result FROM owner_commands "
             "WHERE json_extract(envelope,'$.body.data.project_id')=? ORDER BY created_at,rowid",
@@ -414,6 +422,15 @@ class AccountBackend:
             action, data = body["action"], body["data"]
             if row["state"] == "applied" and action in {"dispatch", "withdraw"}:
                 legacy_dispatch[data["id"]] = action
+            if action in {"workspace-set", "workspace-default"} and not delegated and row["owner_id"] == user:
+                workspace_commands[row["node"]] = {
+                    "id": row["id"],
+                    "node": row["node"],
+                    "state": row["state"],
+                    "error": safe_message(json.loads(row["result"] or "{}").get("error"), "目录配置失败")
+                    if row["state"] == "failed"
+                    else None,
+                }
             if action not in PROJECT_AGENT_ACTIONS:
                 continue
             backend = (
@@ -423,7 +440,7 @@ class AccountBackend:
             report = json.loads(row["result"] or "{}")
             if row["state"] == "applied":
                 applied[key] = (action, report)
-                if action == "project-agent-create" and data.get("workspace_mode"):
+                if action in {"project-agent-create", "project-agent-configure"} and data.get("workspace_mode"):
                     workspace_modes[key] = data["workspace_mode"]
             if not delegated and row["owner_id"] == user:
                 pending[key] = {
@@ -461,7 +478,7 @@ class AccountBackend:
                 settings.setdefault("enabled", bool(member["enabled"]))
                 settings.setdefault("stages", json.loads(bound["stages"]) if bound else ["discuss"])
                 member["project_agent_settings"] = settings
-                if key in workspace_modes:
+                if workspace_modes.get(key) in {"custom", "dedicated"}:
                     member["agent_workspace_mode"] = workspace_modes[key]
             members.append(member)
         result["members"] = members
@@ -472,6 +489,7 @@ class AccountBackend:
             if item["state"] in {"failed", "queued", "claimed"}
             or (item["action"] == "project-agent-create" and item["backend_project"] not in visible)
         ]
+        result["workspace_commands"] = list(workspace_commands.values())
 
     def _attachment_approvals(self, db, user, project=None, *, delegated=False):
         rows = db.execute(
@@ -594,6 +612,7 @@ class AccountBackend:
 
     def _mcp_approvals(self, user, project, delegate_scopes):
         from agent_harness.execution_approvals import execution_requests
+        from agent_harness.native_approvals import owner_view
 
         if project is not None and (not isinstance(project, str) or not project):
             raise ValueError("无效的项目编号")
@@ -612,10 +631,12 @@ class AccountBackend:
                     "FROM permission_requests r JOIN projects p ON p.id=r.project_id JOIN agents g ON g.id=r.agent_id "
                     "JOIN nodes n ON n.name=r.node JOIN project_users m ON m.project_id=r.project_id AND m.user_id=r.owner_id "
                     "WHERE r.owner_id=? AND r.state='pending' AND (? IS NULL OR r.project_id=?) "
-                    "AND g.project_id=r.project_id AND g.owner_id=r.owner_id AND g.node=r.node AND n.owner_id=r.owner_id",
+                    "AND g.project_id=r.project_id AND g.owner_id=r.owner_id AND g.node=r.node AND n.owner_id=r.owner_id "
+                    "AND (g.executor IS NULL OR g.executor<>'codex')",
                     (user, project, project),
                 )
             ]
+            requests.extend({**row, "kind": "permission"} for row in owner_view(db, user, project, pending_only=True))
             requests.extend(
                 {**row, "kind": "attachment", "state": "pending"}
                 for row in self._attachment_approvals(db, user, project, delegated=True)
@@ -852,6 +873,13 @@ class AccountBackend:
                 ]
             return result
         if op == "create-project":
+            if "workspace" in p:
+                if delegate_scopes is not None:
+                    raise PermissionError("Codex 委托身份不能配置项目工作目录")
+                verified = verify_envelope(p["workspace"], user)
+                if verified["public_key"] != public or verified["delegate_scopes"] is not None:
+                    raise PermissionError("新项目的目录配置必须由创建设备签名")
+                return self.owners.create_project_with_workspace(user, p["name"], p["workspace"])
             return self.store.project_create(user, p["name"])
         if op == "project-lifecycle":
             from agent_harness.project_lifecycle import ProjectLifecycle
@@ -1088,6 +1116,10 @@ class AccountBackend:
             return self.owners.enqueue(user, p["envelope"])
         if op == "command-status":
             return self.owners.command(user, p["id"])
+        if op == "workspace-command-status":
+            if delegate_scopes is not None:
+                raise PermissionError("Codex 委托身份不能查询工作目录配置")
+            return self.owners.command(user, p["id"], actions=WORKSPACE_ACTIONS)
         if op == "pair-local":
             node = device_node(public)
             if p.get("node", node) != node:

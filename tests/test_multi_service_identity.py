@@ -90,7 +90,7 @@ class MultiServiceIdentityTests(unittest.TestCase):
                     {"username": "Host", "password": "local", "server": team_url},
                 )
                 Store(root / "team").claim_local_host(host.identity["account_id"], host.profile["node"])
-                project = call(host, "new-project", {"name": "Team project"})["id"]
+                project = host._rpc("create-project", {"name": "Team project"})["id"]
                 invite = call(host, "invite", {"project": project})["invite"]
 
                 joined = call(member, "join-project", {"server": team_url, "invite": invite})
@@ -114,12 +114,8 @@ class MultiServiceIdentityTests(unittest.TestCase):
                 rejected = member.invoke("new-project", {"name": "Member project", "server": team_url})
                 self.assertFalse(rejected["ok"])
                 self.assertIn("只能", rejected["error"])
-                own_project = call(
-                    member,
-                    "new-project",
-                    {"name": "Member project", "server": home_url},
-                )
-                self.assertEqual(own_project["server"], home_url)
+                own_project = member._rpc("create-project", {"name": "Member project"}, server=home_url)
+                self.assertTrue(own_project["id"])
 
                 request = call(
                     linked,

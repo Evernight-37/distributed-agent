@@ -5,7 +5,7 @@ import unittest
 from agent_harness.collaboration_store import Store
 from agent_harness.coordinator import Coordinator
 from agent_harness.project_memory import ProjectMemory
-from agent_harness.storage import SCHEMA_V9, migrate_database
+from agent_harness.storage import SCHEMA_V9, SCHEMA_VERSION, migrate_database
 from tests.helpers import provision_account
 
 
@@ -228,7 +228,7 @@ class ProjectMemoryTests(unittest.TestCase):
                 ],
             )
         migrated = migrate_database(self.store.database)
-        self.assertEqual((migrated["from"], migrated["to"]), (13, 14))
+        self.assertEqual((migrated["from"], migrated["to"]), (13, SCHEMA_VERSION))
         snapshot = self.memory.snapshot(self.owner, self.project)
         self.assertEqual([row["body"] for row in snapshot["notes"]], ["Manual note"])
         self.assertEqual([row["body"] for row in snapshot["candidates"]], ["Review this"])

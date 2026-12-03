@@ -1052,13 +1052,56 @@ function confirmLocalTaskStopped(project, task) {
   });
 }
 
+function projectPermissionDetails(operation) {
+  const details = el("dl", "project-permission-details");
+  const fields = [
+    [t("命令", "Command"), operation.command],
+    [t("文件", "Files"), operation.changes?.join("\n")],
+    [t("授权目录", "Directory access"), operation.grant_root],
+    [t("工作目录", "Working directory"), operation.cwd],
+    [
+      t("网络目标", "Network destination"),
+      operation.network &&
+        [operation.network.protocol, operation.network.host]
+          .filter(Boolean)
+          .join(" · "),
+    ],
+    [
+      t("请求的额外访问权限", "Additional access requested"),
+      operation.additional_permissions &&
+        JSON.stringify(operation.additional_permissions, null, 2),
+    ],
+    [t("原因", "Reason"), operation.reason],
+  ];
+  for (const [label, value] of fields) {
+    if (value) details.append(el("dt", "", label), el("dd", "", value));
+  }
+  return details;
+}
+
 function confirmPermissionRequest(project, agent, request, approve) {
-  modal(
-    approve
-      ? t("批准本次提权", "Approve extra permissions")
-      : t("拒绝本次提权", "Deny extra permissions"),
-    (body, actions) => {
-      body.append(el("p", "", agent.name));
+  const operation = request.operation;
+  if (operation && request.state !== "pending") return;
+  const approvalTitle = operation
+    ? t("批准此操作", "Approve this operation")
+    : t("批准本次提权", "Approve extra permissions");
+  const denialTitle = operation
+    ? t("拒绝此操作", "Deny this operation")
+    : t("拒绝本次提权", "Deny extra permissions");
+  modal(approve ? approvalTitle : denialTitle, (body, actions) => {
+    body.append(el("p", "", agent.name));
+    if (operation) {
+      body.append(projectPermissionDetails(operation));
+      note(
+        body,
+        approve
+          ? t(
+              "此次批准仅适用于上面列出的操作。",
+              "This approval applies only to the operation shown above.",
+            )
+          : t("Codex 将收到拒绝结果。", "Codex will receive the denial."),
+      );
+    } else {
       if (request.reason)
         body.append(el("p", "", projectPermissionReason(request.reason)));
       note(
@@ -1073,26 +1116,26 @@ function confirmPermissionRequest(project, agent, request, approve) {
               "The request will close. Future runs use the project's existing permissions.",
             ),
       );
-      actions.append(
-        button(t("返回", "Back"), closeModal),
-        button(
-          approve
-            ? t("确认批准", "Confirm approval")
-            : t("确认拒绝", "Confirm denial"),
-          async () => {
-            await api("permission-decide", {
-              project,
-              request_id: request.id,
-              approve,
-            });
-            closeModal();
-            if (S.project === project) await refresh(true);
-          },
-          approve ? "primary" : "danger",
-        ),
-      );
-    },
-  );
+    }
+    actions.append(
+      button(t("返回", "Back"), closeModal),
+      button(
+        approve
+          ? t("确认批准", "Confirm approval")
+          : t("确认拒绝", "Confirm denial"),
+        async () => {
+          await api("permission-decide", {
+            project,
+            request_id: request.id,
+            approve,
+          });
+          closeModal();
+          if (S.project === project) await refresh(true);
+        },
+        approve ? "primary" : "danger",
+      ),
+    );
+  });
 }
 
 function projectPermissionReason(reason) {
@@ -1492,17 +1535,34 @@ function renderProject() {
       const request = m.permission_request;
       const requestAgent =
         request && v.members.find((agent) => agent.id === request.agent_id);
-      const messageBody =
+      if (
         m.sender_type === "system" &&
-        request?.reason &&
+        request?.operation &&
         requestAgent?.owner_id === me
-          ? t(
-              m.body,
-              `${requestAgent.name} requests extra permissions for a resumed run: ${projectPermissionReason(request.reason)}`,
-            )
-          : m.body;
-      FoolshipRender.render(body, messageBody);
-      streamMessageText(m, body, msgs);
+      ) {
+        body.textContent =
+          request.operation.kind === "file"
+            ? t(
+                `${requestAgent.name} 请求批准文件更改`,
+                `${requestAgent.name} requests approval for a file change`,
+              )
+            : t(
+                `${requestAgent.name} 请求批准命令`,
+                `${requestAgent.name} requests approval for a command`,
+              );
+      } else {
+        const messageBody =
+          m.sender_type === "system" &&
+          request?.reason &&
+          requestAgent?.owner_id === me
+            ? t(
+                m.body,
+                `${requestAgent.name} requests extra permissions for a resumed run: ${projectPermissionReason(request.reason)}`,
+              )
+            : m.body;
+        FoolshipRender.render(body, messageBody);
+        streamMessageText(m, body, msgs);
+      }
     }
     bubble.append(metadata, body);
     if (cardRecord) {
@@ -1566,13 +1626,19 @@ function renderProject() {
       if (agent?.owner_id === me) {
         const state = {
           pending: t("等待机器主人批准", "Waiting for device owner approval"),
-          approved: t("已批准一次续跑", "Approved for one resumed run"),
+          approved: request.operation
+            ? t("此操作已批准", "Operation approved")
+            : t("已批准一次续跑", "Approved for one resumed run"),
           consumed: t("单次授权已使用", "One-time approval used"),
           denied: t("申请已拒绝", "Request denied"),
+          expired: t("申请已过期", "Request expired"),
+          cancelled: t("申请已取消", "Request cancelled"),
         }[request.state];
         const permission = el("div", "project-message-permission");
         if (state) permission.append(el("strong", "", state));
-        if (request.state === "pending") {
+        if (request.operation)
+          permission.append(projectPermissionDetails(request.operation));
+        if (request.state === "pending" && !readOnly) {
           const decisions = el("div", "project-inspector-actions");
           decisions.append(
             button(
@@ -1981,6 +2047,24 @@ function renderProject() {
       ),
     ),
   );
+  for (const command of v.workspace_commands || []) {
+    if (!["queued", "claimed", "failed"].includes(command.state)) continue;
+    const failed = command.state === "failed";
+    members.append(
+      el(
+        "div",
+        failed ? "member" : "member pending",
+        `${deviceName(command.node, v.server || p.server || S.server)} · ${
+          failed
+            ? projectWorkspaceError(command)
+            : t(
+                "等待执行机器确认目录。",
+                "Waiting for the device to confirm the folder.",
+              )
+        }`,
+      ),
+    );
+  }
   const agentCommands = v.project_agent_commands || [];
   for (const command of agentCommands) {
     if (command.action === "project-agent-create") {
@@ -2264,7 +2348,7 @@ function projectWorkspaceReady(view, node, user) {
       (item) =>
         item.node === node &&
         item.owner_id === user &&
-        !item.agent_workspace_mode,
+        (!item.agent_workspace_mode || item.agent_workspace_mode === "shared"),
     )
   );
 }
@@ -2274,11 +2358,13 @@ async function openProjectAgentForm(agent = null) {
   const project = view.project.id;
   const server = view.server || view.project.server || S.server;
   const user = S.dash.user.id;
-  const devices = (S.dash.devices || []).filter(
-    (device) =>
-      (device.server || S.server) === server &&
-      (agent ? (device.node || device.id) === agent.node : !!device.last_seen),
-  );
+  const devices = agent
+    ? (S.dash.devices || []).filter(
+        (device) =>
+          (device.server || S.server) === server &&
+          (device.node || device.id) === agent.node,
+      )
+    : projectWorkspaceDevices(server);
   const localConfig = devices.some((device) => device.local)
     ? await api("settings-get").catch(() => null)
     : null;
@@ -2318,38 +2404,53 @@ async function openProjectAgentForm(agent = null) {
           t("执行机器 · ", "Device · ") + deviceName(agent.node, server),
         );
       } else {
-        machine = field(body, t("执行机器", "Device"), "", [
-          ["", t("选择已接入的机器", "Select a connected device")],
-          ...devices.map((device) => [
-            device.node || device.id,
-            device.name +
-              (device.local ? t(" · 本机", " · This device") : "") +
-              (device.online ? "" : t(" · 离线", " · Offline")),
-          ]),
-        ]);
+        machine = field(
+          body,
+          t("执行机器", "Device"),
+          "",
+          projectWorkspaceDeviceOptions(devices),
+        );
       }
       const selectedNode = () => agent?.node || machine.value;
       const selectedDevice = () =>
         devices.find((device) => (device.node || device.id) === selectedNode());
+      const editableWorkspaces = view.capabilities?.includes(
+        "project_workspace_v1",
+      );
       const agentWorkspaces =
-        !agent && view.capabilities?.includes("agent_workspace_v1");
+        editableWorkspaces ||
+        (!agent && view.capabilities?.includes("agent_workspace_v1"));
+      const currentWorkspaceMode = agent?.agent_workspace_mode || "shared";
       const mode =
         agentWorkspaces &&
-        field(body, t("工作目录", "Working directory"), "dedicated", [
+        field(
+          body,
+          t("工作目录", "Working directory"),
+          agent
+            ? currentWorkspaceMode
+            : editableWorkspaces
+              ? "shared"
+              : "dedicated",
           [
-            "dedicated",
-            t("自动创建专属空目录", "Create a dedicated empty folder"),
+            ["shared", t("使用项目默认目录", "Use the default project folder")],
+            [
+              "dedicated",
+              t("自动创建专属空目录", "Create a dedicated empty folder"),
+            ],
+            [
+              "custom",
+              t(
+                "使用执行机器上的已有目录",
+                "Use an existing folder on the device",
+              ),
+            ],
           ],
-          [
-            "custom",
-            t(
-              "使用执行机器上的已有目录",
-              "Use an existing folder on the device",
-            ),
-          ],
-          ["shared", t("使用项目共享目录", "Use the shared project folder")],
-        ]);
+        );
       let customPath;
+      let projectPath;
+      let folderNode;
+      let customDraft = "";
+      let projectDraft = "";
       const workspace = el("div");
       const modelFields = el("div");
       body.append(workspace, modelFields);
@@ -2476,6 +2577,12 @@ async function openProjectAgentForm(agent = null) {
       syncPort();
 
       const workspaceStates = new Map();
+      const workspaceCommands = new Map(
+        (view.workspace_commands || []).map((command) => [
+          command.node,
+          command,
+        ]),
+      );
       const submit = button(
         agent
           ? t("保存设置", "Save settings")
@@ -2504,10 +2611,19 @@ async function openProjectAgentForm(agent = null) {
                 "Select a device and enter a name and model.",
               ),
             );
-          if (mode && mode.value !== "shared") {
+          const customValue = customPath?.value.trim() || "";
+          const workspaceChanged =
+            agent &&
+            mode &&
+            (mode.value !== currentWorkspaceMode ||
+              (mode.value === "custom" && customValue));
+          if (
+            mode &&
+            ((!agent && mode.value !== "shared") || workspaceChanged)
+          ) {
             fields.workspace_mode = mode.value;
             if (mode.value === "custom") {
-              fields.workspace_path = customPath.value.trim();
+              fields.workspace_path = customValue;
               if (!fields.workspace_path)
                 throw Error(
                   t(
@@ -2516,7 +2632,12 @@ async function openProjectAgentForm(agent = null) {
                   ),
                 );
             }
-          } else if (!agent && workspaceStates.get(node) !== "ready")
+          }
+          if (
+            (!agent || workspaceChanged) &&
+            (!mode || mode.value === "shared") &&
+            workspaceStates.get(node) !== "ready"
+          )
             throw Error(
               t(
                 "请先设置这个项目在目标机器上的工作目录",
@@ -2571,21 +2692,49 @@ async function openProjectAgentForm(agent = null) {
       actions.append(submit);
 
       function renderWorkspace() {
-        workspace.replaceChildren();
         const node = selectedNode();
-        if (agent || !node) {
-          submit.disabled =
-            !node || capabilities.get(node)?.state === "loading";
+        if (folderNode !== node) {
+          customDraft = projectDraft = "";
+        } else {
+          if (customPath) customDraft = customPath.value;
+          if (projectPath) projectDraft = projectPath.value;
+        }
+        folderNode = node;
+        customPath = projectPath = undefined;
+        workspace.replaceChildren();
+        const loading = capabilities.get(node)?.state === "loading";
+        if (!node || (agent && !mode)) {
+          submit.disabled = !node || loading;
           return;
         }
         if (mode && mode.value !== "shared") {
-          submit.disabled = false;
-          if (mode.value === "custom")
-            customPath = field(
-              workspace,
-              t("执行机器上的绝对路径", "Absolute path on the device"),
-              "",
-            );
+          submit.disabled = loading;
+          if (mode.value === "custom") {
+            customPath = editableWorkspaces
+              ? projectWorkspacePathField(workspace, selectedDevice).input
+              : field(
+                  workspace,
+                  t("执行机器上的绝对路径", "Absolute path on the device"),
+                  "",
+                );
+            customPath.value = customDraft;
+            if (agent && currentWorkspaceMode === "custom")
+              customPath.placeholder = t(
+                "留空以保留当前目录",
+                "Leave blank to keep the current folder",
+              );
+          }
+          return;
+        }
+        if (agent && currentWorkspaceMode === "shared") {
+          submit.disabled = loading;
+          note(
+            workspace,
+            t(
+              "此 Agent 使用项目默认目录。",
+              "This agent uses the default project folder.",
+            ),
+          );
           return;
         }
         if (!workspaceStates.has(node))
@@ -2593,8 +2742,11 @@ async function openProjectAgentForm(agent = null) {
             node,
             projectWorkspaceReady(view, node, user) ? "ready" : "unset",
           );
-        const state = workspaceStates.get(node);
-        submit.disabled = state !== "ready";
+        const command = workspaceCommands.get(node);
+        const state = ["queued", "claimed"].includes(command?.state)
+          ? "pending"
+          : workspaceStates.get(node);
+        submit.disabled = state !== "ready" || loading;
         if (state === "ready") {
           workspace.append(
             el(
@@ -2624,12 +2776,56 @@ async function openProjectAgentForm(agent = null) {
         if (state === "pending") {
           row.append(
             button(t("检查配置状态", "Check status"), async () => {
-              const latest = await api("project", { id: project });
-              if (projectWorkspaceReady(latest, node, user))
-                workspaceStates.set(node, "ready");
-              renderWorkspace();
+              if (command?.id) {
+                const status = await api("workspace-command", {
+                  command_id: command.id,
+                  server,
+                });
+                workspaceCommands.set(node, status);
+                if (status.state === "applied")
+                  workspaceStates.set(node, "ready");
+                else if (status.state === "failed")
+                  workspaceStates.set(node, "unset");
+              } else {
+                const latest = await api("project", { id: project });
+                if (projectWorkspaceReady(latest, node, user))
+                  workspaceStates.set(node, "ready");
+              }
+              if (selectedNode() === node) renderWorkspace();
             }),
           );
+        } else if (editableWorkspaces) {
+          workspace.append(row);
+          if (command?.state === "failed")
+            note(workspace, projectWorkspaceError(command));
+          projectPath = projectWorkspacePathField(
+            workspace,
+            selectedDevice,
+          ).input;
+          projectPath.value = projectDraft;
+          workspace.append(
+            button(t("设置项目目录", "Set project folder"), async () => {
+              const path = projectPath.value.trim();
+              if (!path)
+                throw Error(
+                  t(
+                    "请输入执行机器上的绝对路径",
+                    "Enter an absolute path on the device",
+                  ),
+                );
+              const result = await api("workspace-configure", {
+                project,
+                node,
+                server,
+                workspace_path: path,
+              });
+              if (result.command) workspaceCommands.set(node, result.command);
+              if (result.pending) workspaceStates.set(node, "pending");
+              else if (result.configured) workspaceStates.set(node, "ready");
+              if (selectedNode() === node) renderWorkspace();
+            }),
+          );
+          return;
         } else {
           row.append(
             button(

@@ -112,7 +112,8 @@ def _codex_catalog(root, exe, names):
 
 
 def _dsh_catalog(root, exe, names):
-    with tempfile.TemporaryDirectory(prefix="foolship-dsh-catalog-") as scratch:
+    with tempfile.TemporaryDirectory(prefix="foolship-dsh-catalog-") as scratch, executors.dsh_local_auth(root) as auth:
+        provider, credentials = auth
         directory = Path(scratch)
         report, patch = directory / "catalog.json", directory / "patch.json"
         (directory / "catalog.js").write_text(_DSH_CATALOG, encoding="utf-8")
@@ -120,14 +121,14 @@ def _dsh_catalog(root, exe, names):
             patch,
             [
                 {"id": "headless-runner", "disabled": True},
-                {"id": "credentials", "disabled": False},
+                *executors.dsh_auth_patch(provider, credentials),
                 {
                     "insert": [
                         {
                             "id": "foolship-model-catalog",
                             "name": "./catalog.js",
                             "config": {
-                                "provider": executors.dsh_provider(root),
+                                "provider": provider,
                                 "models": names,
                                 "result": str(report),
                             },
@@ -163,7 +164,13 @@ def _fingerprint(root, kind, names):
         files.extend([home / "config.toml", home / "auth.json"])
     else:
         home = dsh_home()
-        files.extend([home / "cordis.patch.yml", home / "profiles" / executors.DSH_PROFILE / "cordis.patch.yml"])
+        files.extend(
+            [
+                home / "cordis.patch.yml",
+                home / "profiles" / executors.DSH_PROFILE / "cordis.patch.yml",
+                executors.dsh_credential_source(),
+            ]
+        )
     stamps = []
     for file in files:
         try:

@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -647,12 +648,17 @@ def _rpc(request, managed_runtime=None):
             # Native sessions can remember the last explicit effort. Isolate
             # engine defaults so subsequent turns cannot inherit that override.
             native_default = project.get("effort") == "default"
-            session_kind = kind + "-default" if native_default else kind
+            isolated = kind == executors.DSH or bool(channel and project.get("local_control"))
+            session_kind = kind + ("-isolated" if isolated else "")
+            if native_default:
+                session_kind += "-default"
+            if revision := project.get("workspace_revision", 0):
+                session_kind += f"-w{revision}"
             session_file = "session-" + session_kind + ".json"
             if channel:
                 identifier(channel)
                 session_file = "channels/" + channel + "-" + session_kind + ".json"
-            elif not native_default and not (directory / session_file).is_file():
+            elif not isolated and not native_default and not revision and not (directory / session_file).is_file():
                 # Older installs kept one thread id for the single executor the
                 # machine ran before routing existed; adopt it only for that one.
                 legacy = directory / "session.json"
@@ -665,6 +671,7 @@ def _rpc(request, managed_runtime=None):
                 "prompt": request["prompt"],
                 "memory": {} if channel else read_json(directory / "memory.json"),
                 "thread_id": session["thread_id"],
+                "codex_account": session.get("codex_account"),
                 "session_file": session_file,
                 "previous_job": session.get("last_job"),
                 "managed_turn": bool(channel),
@@ -799,7 +806,7 @@ If a foolship_reply tool is available, call it once with the structured result i
 - work_proposal is only a draft for explicit human confirmation, never authorization to start work. Use it only as the project administrator in a human-directed turn. Include the complete title, instructions, deliverable, acceptance, validation, agent, allowed_files, stage, visibility and reference_message_ids. For a new draft omit id and revision or set both to null. The Hub assigns them and reports whether the draft was saved. For a change use the existing id and current base revision supplied in the context. The Hub increments the version.
 - work_follow_up identifies one existing work item when the human explicitly asks for further action in that same scope. Use only an unambiguous work_id supplied in context; do not rewrite the human request or broaden the work.
 - work_delivery is only for a scheduled project-work execution. Put the actual requested result in work_delivery.summary even for a one-line result, use an empty links list when there are no links, and leave message_id null. The chat reply alone cannot register a delivery. Do not create unrelated tasks, executions or messages from that scoped turn.
-Use the tools your executor gives you. Your task stage describes its intent; the executor and machine owner decide what is permitted. You may spawn your own sub-agents and remain responsible for the combined result. If this task needs extra execution permissions, put request:{"reason": "..."} in the reply. The machine owner can approve one continuation of this task.
+Use the tools your executor gives you. Your task stage describes its intent; the executor and machine owner decide what is permitted. You may spawn your own sub-agents and remain responsible for the combined result.
 Never reveal a human's private message outside its conversation. Do not read credentials or contact outside parties unless the task says so.
 """
 
@@ -886,9 +893,9 @@ def build_command(exe, project, thread_id):
     return executors.codex_command(exe, project, thread_id)
 
 
-def effective_model(thread_id, since=None, *, kind=None):
+def effective_model(thread_id, since=None, *, kind=None, home=None):
     """The model the executor actually used, when it records one."""
-    return executors.effective_model(kind or executors.selected(ROOT), thread_id, since)
+    return executors.effective_model(kind or executors.selected(ROOT), thread_id, since, home=home)
 
 
 def final_action_schema(policy, project_tools=False):
@@ -1306,7 +1313,7 @@ def is_chat_context(context):
     )
 
 
-def managed_prompt(config, thread_id, policy, *, project_tools, file_delivery, inbound=()):
+def managed_prompt(config, thread_id, policy, *, project_tools, file_delivery, inbound=(), codex_approvals=None):
     """Render the model input only. Authorization and file handling use the original contract."""
     context = contract_spec(config)
     chat = is_chat_context(context)
@@ -1320,6 +1327,14 @@ def managed_prompt(config, thread_id, policy, *, project_tools, file_delivery, i
     first = not prior if chat else not thread_id
     rules = reply_rules(policy, first, project_tools=project_tools, file_delivery=file_delivery)
     sections = [rules]
+    if codex_approvals is True:
+        sections.append(
+            "If a specific command or file edit needs more access, use Codex's native tool approval for that operation."
+        )
+    elif codex_approvals is None:
+        sections.append(
+            'If this task needs extra execution permissions, put request:{"reason": "..."} in the reply. The machine owner can approve one continuation of this task.'
+        )
     if inbound:
         sections.extend(["ATTACHMENTS FROM THE CONVERSATION (inside the project directory):", *inbound])
     if not prior:
@@ -1405,6 +1420,7 @@ def run(job):
     directory = None
     state = read_json(path / "state.json", {"job": job})
     proc = None
+    local_auth = ExitStack()
     try:
         config = read_json(path / "request.json")
         directory = project_dir(config["project"]["name"])
@@ -1447,6 +1463,7 @@ def run(job):
         if managed and kind == executors.CODEX:
             schema_path = path / "reply-schema.json"
             write_json(schema_path, reply_schema(policy, project_tools=project_tools))
+        dsh_auth = local_auth.enter_context(executors.dsh_local_auth(ROOT)) if kind == executors.DSH else None
         command = executors.command(
             ROOT,
             exe,
@@ -1456,6 +1473,7 @@ def run(job):
             managed=managed,
             schema_path=schema_path,
             kind=kind,
+            dsh_auth=dsh_auth,
             **({"project_tools": True} if project_tools else {}),
         )
         try:
@@ -1679,16 +1697,19 @@ def run(job):
                 os.killpg(proc.pid, signal.SIGKILL)
         state.update(status="failed", error=str(exc), finished_at=now())
     finally:
-        with lock(ROOT / "registry.lock"):
-            # A cancel accepted before the final state commit wins, even if CLI just exited.
-            cancel = read_json(path / "cancel.json")
-            if cancel:
-                state.update(status="cancelled", cancel_requested_at=cancel["requested_at"])
-            write_json(path / "state.json", state)
-            if directory:
-                active = read_json(directory / "active.json")
-                if active and active["job"] == job:
-                    write_json(directory / "active.json", None)
+        try:
+            local_auth.close()
+        finally:
+            with lock(ROOT / "registry.lock"):
+                # A cancel accepted before the final state commit wins, even if CLI just exited.
+                cancel = read_json(path / "cancel.json")
+                if cancel:
+                    state.update(status="cancelled", cancel_requested_at=cancel["requested_at"])
+                write_json(path / "state.json", state)
+                if directory:
+                    active = read_json(directory / "active.json")
+                    if active and active["job"] == job:
+                        write_json(directory / "active.json", None)
 
 
 if __name__ == "__main__":

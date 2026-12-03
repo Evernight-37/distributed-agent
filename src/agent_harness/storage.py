@@ -14,7 +14,7 @@ from pathlib import Path
 from agent_harness.common import lock
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 BACKUP_RETENTION = 5
 
 
@@ -351,6 +351,26 @@ CREATE TABLE IF NOT EXISTS project_tool_results(
 """
 
 
+SCHEMA_V15 = """
+CREATE TABLE IF NOT EXISTS native_approvals(
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    source_task_id TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    node TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending','approved','denied','cancelled')),
+    created_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS native_approvals_owner ON native_approvals(owner_id,project_id,state);
+CREATE INDEX IF NOT EXISTS native_approvals_job ON native_approvals(job_id,state);
+"""
+
+
 MEMORY_FIELDS = {
     "state": "TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','pending','archived','restricted'))",
     "kind": "TEXT CHECK(kind IN ('rule','decision','fact'))",
@@ -432,6 +452,10 @@ def _v4_layout_current(connection):
     return "project_workspaces" in tables and "project_artifacts" not in tables
 
 
+def _v15_layout_current(connection):
+    return "executor" in _columns(connection, "agents") and bool(_columns(connection, "native_approvals"))
+
+
 def _private(path, directory=False):
     try:
         os.chmod(path, 0o700 if directory else 0o600)
@@ -471,10 +495,11 @@ def _integrity(connection):
     row = connection.execute("PRAGMA quick_check").fetchone()
     if not row or row[0] != "ok":
         raise RuntimeError("协作数据库完整性检查失败")
-    if connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION and not _v14_layout_current(
-        connection
-    ):
-        raise RuntimeError("协作数据库缺少项目记忆或归档字段")
+    if connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION:
+        if not _v14_layout_current(connection):
+            raise RuntimeError("协作数据库缺少项目记忆或归档字段")
+        if not _v15_layout_current(connection):
+            raise RuntimeError("协作数据库缺少逐项审批字段")
 
 
 def inspect_database(database):
@@ -619,6 +644,7 @@ def migrate_database(database, backup_root=None):
                 and connection.execute("SELECT 1 FROM sqlite_master WHERE name='project_work_cards'").fetchone()
                 and connection.execute("SELECT 1 FROM sqlite_master WHERE name='project_tool_results'").fetchone()
                 and _v14_layout_current(connection)
+                and _v15_layout_current(connection)
             ):
                 _integrity(connection)
                 _private(database)
@@ -821,6 +847,19 @@ def migrate_database(database, backup_root=None):
                         (14, time.time()),
                     )
                     connection.execute("PRAGMA user_version=14")
+                if current < 15 or not _v15_layout_current(connection):
+                    if "executor" not in _columns(connection, "agents"):
+                        connection.execute(
+                            "ALTER TABLE agents ADD COLUMN executor TEXT CHECK(executor IN ('codex','dsh'))"
+                        )
+                    for statement in SCHEMA_V15.split(";"):
+                        if statement.strip():
+                            connection.execute(statement)
+                    connection.execute(
+                        "INSERT OR REPLACE INTO schema_migrations(version,applied_at) VALUES(?,?)",
+                        (15, time.time()),
+                    )
+                    connection.execute("PRAGMA user_version=15")
                 connection.commit()
                 _integrity(connection)
                 connection.execute("PRAGMA journal_mode=WAL")

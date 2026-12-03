@@ -27,6 +27,7 @@ SERVICE_RUNTIME_FILES = (
     "warm_worker.py",
     "jobrunner.py",
     "appserver_client.py",
+    "codex_approvals.py",
     "release_info.py",
     "owner_worker.py",
     "owner_backend.py",

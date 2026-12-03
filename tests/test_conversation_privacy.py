@@ -225,7 +225,7 @@ class SignedConversationApiTests(unittest.TestCase):
                         {"username": name, "password": "pw", "server": address},
                     )
                 Store(root / "service").claim_local_host(a.identity["account_id"], a.profile["node"])
-                project = call(a, "new-project", {"name": "private test"})["id"]
+                project = a._rpc("create-project", {"name": "private test"})["id"]
                 for bridge in (b, c):
                     invite = call(a, "invite", {"project": project})["invite"]
                     call(bridge, "join-project", {"server": address, "invite": invite})

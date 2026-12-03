@@ -66,10 +66,23 @@ class OwnerControl:
                 return response
             write_json(receipt, {"fingerprint": fingerprint, "phase": "started"})
             try:
-                result = self._run(body["action"], self._payload(body))
+                body_action = body["action"]
+                payload = self._payload(body)
+                if body_action == "workspace-set":
+                    payload = {
+                        "project_id": payload["project_id"],
+                        "path": self._open_workspace(payload, body["id"]),
+                    }
+                result = self._run(body_action, payload)
                 response = {"state": "applied", "result": result}
             except Exception as exc:
-                response = {"state": "failed", "result": {"error": str(exc)}}
+                error = str(exc)
+                if isinstance(exc, (OSError, RuntimeError)) and (
+                    body["action"] in {"workspace-configure", "workspace-default", "workspace-set"}
+                    or "workspace_mode" in body.get("data", {})
+                ):
+                    error = "执行机器无法访问或保存工作目录配置"
+                response = {"state": "failed", "result": {"error": error}}
             write_json(
                 receipt,
                 {"fingerprint": fingerprint, "phase": "done", "response": response},
@@ -89,7 +102,7 @@ class OwnerControl:
         sealed = body.get("sealed")
         if sealed is None:
             return cleartext
-        if body["action"] in PROJECT_AGENT_ACTIONS:
+        if body["action"] in PROJECT_AGENT_ACTIONS | {"workspace-set"}:
             raise PermissionError("项目 Agent 操作必须使用可核对的项目标识")
         from agent_harness import sealing
 
@@ -113,6 +126,16 @@ class OwnerControl:
     def _workspace_file(self):
         return self.root / "project-workspaces.json"
 
+    def _workspace_bindings(self, project):
+        return [
+            binding
+            for binding in self.connector.bindings()
+            if binding.get("project_id") == project
+            and binding.get("assigned", True)
+            and not binding.get("agent_workspace")
+            and not binding.get("project_deleted")
+        ]
+
     def _workspaces(self):
         """Return local project-to-directory mappings, migrating legacy bindings.
 
@@ -129,7 +152,7 @@ class OwnerControl:
         workspaces = document["workspaces"]
         by_project = {}
         for binding in self.connector.bindings():
-            if binding.get("agent_workspace"):
+            if binding.get("agent_workspace") or not binding.get("assigned", True) or binding.get("project_deleted"):
                 continue
             project_id = binding.get("project_id")
             backend = binding.get("backend_project")
@@ -168,42 +191,69 @@ class OwnerControl:
             raise ValueError("项目工作目录不存在，请重新选择")
         return str(path.resolve())
 
-    def _configure_workspace(self, data):
+    def _configure_workspace(self, data, *, report_changes=False):
         project_id = data.get("project_id")
         if not isinstance(project_id, str) or not 1 <= len(project_id) <= 120:
             raise ValueError("Invalid shared project")
-        remote = data.get("path")
-        if not isinstance(remote, str):
-            raise ValueError("Choose an existing absolute directory")
-        path = Path(remote)
-        if not path.is_absolute() or path == Path(path.anchor) or not path.is_dir():
-            raise ValueError("Choose an existing absolute directory, not a drive root")
-        resolved = path.resolve()
-        if resolved == Path(resolved.anchor):
-            raise ValueError("Choose an existing absolute directory, not a drive root")
-        remote = str(resolved)
-        bindings = [
-            b for b in self.connector.bindings() if b.get("project_id") == project_id and not b.get("agent_workspace")
-        ]
-        # Preserve each backend project's independent Codex sessions while all
-        # employees dispatched to this shared project use the same local tree.
+        remote = self._existing_workspace(data.get("path"))
         with lock(self.root / "registry.lock"):
-            for binding in bindings:
-                self._idle(binding["backend_project"])
+            bindings = self._workspace_bindings(project_id)
             document = read_json(self._workspace_file(), {"version": 1, "workspaces": {}})
             if not isinstance(document, dict) or not isinstance(document.get("workspaces"), dict):
                 raise ValueError("Invalid local project workspace registry")
-            document["version"] = 1
-            document["workspaces"][project_id] = {"status": "ready", "remote_path": remote}
+            for binding in self.connector.bindings():
+                if not binding.get("assigned", True) or not binding.get("agent_workspace"):
+                    continue
+                record = read_json(self.root / "projects" / binding["backend_project"] / "project.json", {})
+                if record.get("remote_path") and Path(record["remote_path"]).resolve() == remote:
+                    raise ValueError("该目录已绑定为 Agent 专用目录")
+            changes = []
             for binding in bindings:
-                project_path = self.root / "projects" / binding["backend_project"] / "project.json"
-                project = read_json(project_path)
-                if project:
-                    project["remote_path"] = remote
-                    validate_project(project)
-                    write_json(project_path, project)
-            write_json(self._workspace_file(), document)
-        return {"project_id": project_id, "configured": True}
+                backend = binding["backend_project"]
+                self._idle(backend)
+                project_path = self.root / "projects" / backend / "project.json"
+                current = read_json(project_path)
+                if not current:
+                    raise ValueError("找不到继承项目目录的 Agent 配置")
+                updated = self._change_workspace(current, remote)
+                if updated != current:
+                    changes.append((project_path, current, updated))
+            document["version"] = 1
+            document["workspaces"][project_id] = {"status": "ready", "remote_path": str(remote)}
+            applied = []
+            try:
+                for path, old, updated in changes:
+                    write_json(path, updated)
+                    applied.append((path, old))
+                write_json(self._workspace_file(), document)
+            except OSError:
+                for path, old in reversed(applied):
+                    write_json(path, old)
+                raise
+        return {
+            "project_id": project_id,
+            "configured": True,
+            **({"workspace_changed": bool(changes)} if report_changes else {}),
+        }
+
+    @staticmethod
+    def _existing_workspace(value):
+        if not isinstance(value, str) or not value or len(value) > 4096 or "\0" in value:
+            raise ValueError("请输入执行机器上已有目录的绝对路径")
+        target = Path(value)
+        if not target.is_absolute() or not target.is_dir():
+            raise ValueError("执行机器上找不到指定的绝对目录")
+        target = target.resolve()
+        if target == Path(target.anchor):
+            raise ValueError("请选择根目录下的项目目录")
+        return target
+
+    @staticmethod
+    def _change_workspace(record, target):
+        result = dict(record, remote_path=str(target))
+        if Path(record["remote_path"]).resolve() != Path(target).resolve():
+            result["workspace_revision"] = record.get("workspace_revision", 0) + 1
+        return validate_project(result)
 
     def _configure_default_workspace(self, data):
         """Create a receiver-local default without disclosing its path to the Hub."""
@@ -221,34 +271,16 @@ class OwnerControl:
         if not target.is_relative_to(resolved_root):
             raise ValueError("Invalid default workspace")
 
-        bindings = [
-            b for b in self.connector.bindings() if b.get("project_id") == project_id and not b.get("agent_workspace")
-        ]
-        with lock(self.root / "registry.lock"):
-            document = read_json(self._workspace_file(), {"version": 1, "workspaces": {}})
-            if not isinstance(document, dict) or not isinstance(document.get("workspaces"), dict):
-                raise ValueError("Invalid local project workspace registry")
-            existing = document["workspaces"].get(project_id)
-            if isinstance(existing, dict) and existing.get("status") == "ready":
-                current = Path(existing.get("remote_path", ""))
-                if current.is_absolute() and current.is_dir():
-                    return {"project_id": project_id, "configured": True, "existing": True}
-            for binding in bindings:
-                self._idle(binding["backend_project"])
-            target.mkdir(parents=True, exist_ok=True)
-            document["version"] = 1
-            document["workspaces"][project_id] = {
-                "status": "ready",
-                "remote_path": str(target),
-            }
-            for binding in bindings:
-                project_path = self.root / "projects" / binding["backend_project"] / "project.json"
-                project = read_json(project_path)
-                if project:
-                    project["remote_path"] = str(target)
-                    validate_project(project)
-                    write_json(project_path, project)
-            write_json(self._workspace_file(), document)
+        document = read_json(self._workspace_file(), {"version": 1, "workspaces": {}})
+        if not isinstance(document, dict) or not isinstance(document.get("workspaces"), dict):
+            raise ValueError("Invalid local project workspace registry")
+        existing = document["workspaces"].get(project_id)
+        if isinstance(existing, dict) and existing.get("status") == "ready":
+            current = Path(existing.get("remote_path", ""))
+            if current.is_absolute() and current.is_dir():
+                return {"project_id": project_id, "configured": True, "existing": True}
+        target.mkdir(parents=True, exist_ok=True)
+        self._configure_workspace({"project_id": project_id, "path": str(target)})
         return {"project_id": project_id, "configured": True, "default": True}
 
     def _configure_receive_directory(self, data):
@@ -377,7 +409,7 @@ class OwnerControl:
             **({"model_config_version": model_version} if model_version is not None else {}),
         }
 
-    def _write_project_settings(self, backend, settings, workspace=None):
+    def _write_project_settings(self, backend, settings, workspace=None, *, rebind=False):
         path = self.root / "projects" / backend / "project.json"
         options = {k: settings[k] for k in ("model", "effort", "timeout", "strict_worktree")}
         if "model_config_version" in settings:
@@ -393,11 +425,32 @@ class OwnerControl:
                     "memory": {"revision": 0, "facts": [], "decisions": [], "open_questions": []},
                 }
             )
+        elif rebind:
+            with lock(self.root / "registry.lock"):
+                self._idle(backend)
+                registered = read_json(path)
+                updated = self._change_workspace(dict(registered, **options), workspace)
+                write_json(path, updated)
         else:
             if workspace is not None and Path(registered["remote_path"]).resolve() != Path(workspace).resolve():
                 raise ValueError("Existing project directory differs; choose the project workspace again")
             self.connector.executor({"action": "configure", "project": backend, **options})
         self._remember_network(backend, settings["network"])
+
+    def _open_workspace(self, data, identity):
+        from agent_harness import sealing
+
+        pair = self.connector.config.get("encrypt_key") or {}
+        if not pair.get("private_key"):
+            raise ValueError("执行机器缺少目录解密密钥")
+        opened = sealing.open_sealed(
+            pair["private_key"],
+            data["sealed_workspace"],
+            {"target": self.connector.config["node"], "id": identity, "project": data["project_id"]},
+        )
+        if set(opened) != {"path"}:
+            raise ValueError("无效的加密工作目录")
+        return opened["path"]
 
     def _agent_workspace(self, data, backend):
         if data["workspace_mode"] == "dedicated":
@@ -406,24 +459,12 @@ class OwnerControl:
             if target.resolve() != target:
                 raise ValueError("Agent 工作目录不能重定向到其他位置")
         else:
-            from agent_harness import sealing
-
-            pair = self.connector.config.get("encrypt_key") or {}
-            if not pair.get("private_key"):
-                raise ValueError("执行机器缺少目录解密密钥")
-            value = sealing.open_sealed(
-                pair["private_key"],
-                data["sealed_workspace"],
-                {"target": self.connector.config["node"], "id": data["id"], "project": data["project_id"]},
-            ).get("path")
-            if not isinstance(value, str) or not value or len(value) > 4096 or "\0" in value:
-                raise ValueError("请输入执行机器上已有目录的绝对路径")
-            target = Path(value)
-            if not target.is_absolute() or not target.is_dir():
-                raise ValueError("执行机器上找不到指定的绝对目录")
-            target = target.resolve()
-            if target == Path(target.anchor):
-                raise ValueError("请选择根目录下的项目目录")
+            target = self._existing_workspace(self._open_workspace(data, data.get("id") or data["agent_id"]))
+        if any(
+            value.get("remote_path") and Path(value["remote_path"]).resolve() == target
+            for value in self._workspaces().values()
+        ):
+            raise ValueError("该目录已绑定为项目共享目录")
         for record in (self.root / "projects").glob("*/project.json"):
             if record.parent.name == backend:
                 continue
@@ -471,21 +512,38 @@ class OwnerControl:
             if effort not in capability["efforts"]:
                 raise ValueError("执行机器上的该模型不支持思考强度 " + effort)
         name = data["name"].strip()
+        mode = data.get("workspace_mode")
         workspace = None
-        if creating:
-            workspace = self._agent_workspace(data, backend) if data.get("workspace_mode") else self._workspace(project)
-        self._write_project_settings(backend, settings, workspace)
-        self.connector.save_binding(
-            {
-                **(existing or {}),
-                **({"agent_workspace": True} if data.get("workspace_mode") else {}),
-                **result,
-                **settings,
-                "name": name,
-                "assigned": True,
-                "project_scoped": True,
-            }
-        )
+        if mode in {"custom", "dedicated"}:
+            workspace = self._agent_workspace(data, backend)
+        elif creating or mode == "shared":
+            workspace = self._workspace(project)
+        rebind = not creating and workspace is not None
+        path = self.root / "projects" / backend / "project.json"
+        old = read_json(path) if rebind else None
+        if rebind and not old:
+            raise ValueError("找不到项目 Agent 的本机配置")
+        changed = rebind and Path(old["remote_path"]).resolve() != Path(workspace).resolve()
+        try:
+            self._write_project_settings(backend, settings, workspace, rebind=rebind)
+            self.connector.save_binding(
+                {
+                    **(existing or {}),
+                    **({"agent_workspace": mode != "shared"} if mode else {}),
+                    **result,
+                    **settings,
+                    "name": name,
+                    "assigned": True,
+                    "project_scoped": True,
+                }
+            )
+        except Exception:
+            if old is not None:
+                with lock(self.root / "registry.lock"):
+                    write_json(path, old)
+            raise
+        if rebind:
+            result["workspace_changed"] = changed
         return dict(result, name=name, settings=settings, enabled=settings["enabled"])
 
     def _run(self, action, data):
@@ -493,8 +551,8 @@ class OwnerControl:
             raise ValueError("Invalid command data")
         if action == "browse":
             return self._browse(data.get("path"))
-        if action == "workspace-configure":
-            return self._configure_workspace(data)
+        if action in {"workspace-configure", "workspace-set"}:
+            return self._configure_workspace(data, report_changes=action == "workspace-set")
         if action == "workspace-default":
             return self._configure_default_workspace(data)
         if action == "transfer-receive-directory":

@@ -688,6 +688,138 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(response["state"], "failed")
         self.assertFalse(read_json(registry)["workspaces"])
 
+    def sealed_workspace_command(self, project, folder, *, cid, target="n1"):
+        from agent_harness import sealing
+
+        pair = self.connector.config.get("encrypt_key") or sealing.generate_keypair()
+        self.connector.config["encrypt_key"] = pair
+        return self.envelope(
+            "workspace-set",
+            {
+                "project_id": project,
+                "sealed_workspace": sealing.seal(
+                    pair["public_key"], {"path": str(folder)}, {"target": target, "id": cid, "project": project}
+                ),
+            },
+            target=target,
+            cid=cid,
+        )
+
+    def test_create_project_queues_sealed_directory_in_same_transaction(self):
+        self.store.claim_local_host("u1", "n1")
+        project = "project-" + "a" * 32
+        foreign = self.sealed_workspace_command(project, self.workspace, cid="wrong-target", target="n2")
+        with self.assertRaises(PermissionError):
+            self.backend.create_project_with_workspace("u1", "New project", foreign)
+        with self.store.connect() as db:
+            self.assertIsNone(db.execute("SELECT id FROM projects WHERE id=?", (project,)).fetchone())
+        envelope = self.sealed_workspace_command(project, self.workspace, cid="new-workspace")
+        self.assertEqual(
+            self.backend.create_project_with_workspace("u1", "New project", envelope),
+            {"id": project, "name": "New project", "workspace_command": {"id": "new-workspace", "state": "queued"}},
+        )
+        device = {"node": "n1", "owner_id": "u1"}
+        with self.store.connect() as db:
+            self.assertIn(envelope, self.backend.poll(db, device))
+            stored = db.execute("SELECT envelope FROM owner_commands WHERE id='new-workspace'").fetchone()[0]
+            self.assertNotIn(str(self.workspace), stored)
+        response = self.control.apply(envelope)
+        self.assertEqual(
+            response,
+            {"state": "applied", "result": {"project_id": project, "configured": True, "workspace_changed": False}},
+        )
+        with self.store.connect() as db:
+            self.backend.report(db, device, "new-workspace", **response)
+            ready = db.execute("SELECT status FROM project_workspaces WHERE project_id=?", (project,)).fetchone()[0]
+            self.assertEqual(ready, "ready")
+        self.assertEqual(self.control._workspace(project), str(self.workspace.resolve()))
+
+    def test_workspace_changes_inherited_agents_and_preserves_previous_directory_on_failure(self):
+        self.configure_workspace()
+        folder = self.root / "other source"
+        folder.mkdir()
+        override = self.root / "agent source"
+        override.mkdir()
+        device = {"node": "n1", "owner_id": "u1"}
+        settings = {"model": "gpt-5.6-sol", "effort": "low", "enabled": True}
+
+        def create(identity, **extra):
+            result = self.apply_owner_command(
+                "project-agent-create", dict(id=identity, project_id="p1", name=identity, settings=settings, **extra)
+            )
+            self.assertEqual(result["state"], "applied", result)
+            return result["result"]["backend_project"]
+
+        inherited = create("inherited")
+        dedicated = create("dedicated", workspace_mode="dedicated")
+        self.advertise_project_agents()
+        inherited_path = self.connector.root / "projects" / inherited / "project.json"
+        dedicated_path = self.connector.root / "projects" / dedicated / "project.json"
+        original_dedicated = read_json(dedicated_path)
+        with self.store.connect() as db:
+            agent = db.execute("SELECT id FROM agents WHERE backend_project=?", (inherited,)).fetchone()[0]
+            other_agent = db.execute("SELECT id FROM agents WHERE backend_project=?", (dedicated,)).fetchone()[0]
+            for name, owner_agent in (("inherit", agent), ("override", other_agent)):
+                db.execute(
+                    "INSERT INTO permission_requests(id,source_task_id,project_id,agent_id,owner_id,node,reason,"
+                    "state,created_at) VALUES(?,?, 'p1',?, 'u1','n1','previous directory','pending',?)",
+                    (name, "task-" + name, owner_agent, time.time()),
+                )
+
+        def change_workspace(path, cid, expected):
+            command = self.sealed_workspace_command("p1", path, cid=cid)
+            self.backend.enqueue("u1", command)
+            with self.store.connect() as db:
+                statuses = dict(db.execute("SELECT backend_project,configuring FROM agents WHERE project_id='p1'"))
+                self.assertEqual(statuses, {inherited: 1, dedicated: 0})
+                self.assertIn(command, self.backend.poll(db, device))
+            outcome = self.control.apply(command)
+            self.assertEqual(outcome["state"], expected, outcome)
+            with self.store.connect() as db:
+                self.backend.report(db, device, cid, **outcome)
+                self.assertFalse(db.execute("SELECT configuring FROM agents WHERE id=?", (agent,)).fetchone()[0])
+            self.assertEqual(read_json(dedicated_path), original_dedicated)
+
+        change_workspace(self.root / "missing", "bad-new-workspace", "failed")
+        self.assertEqual(read_json(inherited_path)["remote_path"], str(self.workspace))
+        with self.store.connect() as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM permission_requests WHERE id='inherit'").fetchone()[0], "pending"
+            )
+        change_workspace(folder, "replace-workspace", "applied")
+        self.assertEqual(read_json(inherited_path)["workspace_revision"], 1)
+        self.assertEqual(read_json(inherited_path)["remote_path"], str(folder))
+        with self.store.connect() as db:
+            self.assertEqual(
+                dict(db.execute("SELECT id,state FROM permission_requests")),
+                {"inherit": "denied", "override": "pending"},
+            )
+
+        from agent_harness import sealing
+
+        override_envelope = sealing.seal(
+            self.connector.config["encrypt_key"]["public_key"],
+            {"path": str(override)},
+            {"target": "n1", "id": agent, "project": "p1"},
+        )
+        params = dict(agent_id=agent, backend_project=inherited, project_id="p1", name="inherited", settings=settings)
+        result = self.apply_owner_command(
+            "project-agent-configure", dict(params, workspace_mode="custom", sealed_workspace=override_envelope)
+        )
+        self.assertEqual(result["state"], "applied", result)
+        self.assertEqual(read_json(inherited_path)["remote_path"], str(override))
+        self.assertEqual(read_json(inherited_path)["workspace_revision"], 2)
+        self.assertTrue(
+            next(b for b in self.connector.bindings() if b["backend_project"] == inherited)["agent_workspace"]
+        )
+        result = self.apply_owner_command("project-agent-configure", dict(params, workspace_mode="shared"))
+        self.assertEqual(result["state"], "applied", result)
+        self.assertEqual(read_json(inherited_path)["remote_path"], str(folder))
+        self.assertEqual(read_json(inherited_path)["workspace_revision"], 3)
+        self.assertFalse(
+            next(b for b in self.connector.bindings() if b["backend_project"] == inherited)["agent_workspace"]
+        )
+
     def test_receive_directory_is_local_idempotent_and_not_reported(self):
         receive = self.root / "received"
         receive.mkdir()

@@ -37,6 +37,10 @@ Desktop WebView 入口为 `assets/web/app.html`。样式位于 `assets/web/style
 - `dsh_mcp.py`：把上面这个 stdio 服务登记进 DeepSeek Harness **desktop profile** 的补丁层（`~/.dsh/profiles/desktop/cordis.patch.yml`），作用域限于桌面应用里的普通会话；一次性 `headless` profile 不读它，所以派发的任务不受影响。条目只指向数据目录里的稳定启动器 `mcp/launch-<profile>-dsh.*`——运行时路径是内容寻址的，直接钉住会在升级后失效。该文件同时也是 DSH 配置编辑器的写入目标，编辑器按条目替换并保留其它内容，因此只增删 Foolship 标记的两行即可共存；写入保留备份，并把这个补丁作为 overlay 交给 `--dump-config` 解析一次，失败回滚。
 - `common.py`：各进程共享的文件、锁、校验和代理辅助函数。
 
+项目工作目录按执行机器配置。项目 Agent 默认继承该机器的项目目录，也可以设置自己的目录。目录变更由设备主人的签名指令发往接收端，明文路径只由该设备解封并保存。接收端切换实际工作目录后，下一轮使用新的执行器会话，并从当前项目读取可见上下文。
+
+托管 Agent 的原生会话保存在接收端数据下的 `executor-state/codex` 和 `executor-state/dsh`。Codex App Server 在内存里复用本机 ChatGPT 登录，并在需要时重新读取已由 Codex 更新的凭据。DSH 用受限临时目录为原生凭据组件提供当轮快照，运行结束后清理，个人凭据文件保持原样。
+
 Windows 和 macOS 的后台运行目录保存为 `client/agent_harness/`，而不是一组隐式顶层模块。运行时只把 `client/` 加入解释器搜索路径；可变账户数据、项目工作目录和任务目录永远不会成为 Python 导入路径。旧版内容寻址运行时可继续完成正在执行的任务，新版本启动的新服务使用新的包目录。
 
 跨进程入口分为 `desktop_api.py`、`node_api.py` 和签名账户 `hub_api.py`。它们引用

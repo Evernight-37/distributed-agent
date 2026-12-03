@@ -66,10 +66,16 @@ class PublicReplyDecoder:
             return ""
 
 
+class AppServerRequestError(RuntimeError):
+    """A user-facing error safe to send from a registered request handler."""
+
+
 class AppServer:
     """One private stdio app-server process owned by a local worker manager."""
 
-    def __init__(self, command, cwd, env, stderr, *, initialize_timeout=20):
+    def __init__(
+        self, command, cwd, env, stderr, *, initialize_timeout=20, request_handlers=None, deferred_requests=()
+    ):
         self.process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -82,6 +88,8 @@ class AppServer:
         self.inbox = queue.Queue()
         self.pending = []
         self.next_id = 1
+        self.request_handlers = request_handlers or {}
+        self.deferred_requests = frozenset(deferred_requests)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         try:
@@ -92,7 +100,12 @@ class AppServer:
                         "name": "distributed_foolship",
                         "title": "Distributed Foolship",
                         "version": application_version(),
-                    }
+                    },
+                    **(
+                        {"capabilities": {"experimentalApi": True}}
+                        if self.request_handlers or self.deferred_requests
+                        else {}
+                    ),
                 },
                 initialize_timeout,
             )
@@ -126,11 +139,18 @@ class AppServer:
                 raise TimeoutError("Codex app-server did not respond") from None
             if item is None:
                 raise RuntimeError("Codex app-server disconnected")
-            if "id" not in item or "method" not in item:
+            if "id" not in item or "method" not in item or item["method"] in self.deferred_requests:
                 return item
-            # This unattended client has no interactive request handlers. Reply
-            # immediately: the peer can wait for us before finishing our call.
-            self.send({"id": item["id"], "error": {"code": -32601, "message": "Method not supported by this client"}})
+            # Reply immediately: the peer can wait for us before finishing our call.
+            handler = self.request_handlers.get(item["method"])
+            if handler is None:
+                answer = {"error": {"code": -32601, "message": "Method not supported by this client"}}
+            else:
+                try:
+                    answer = {"result": handler(item.get("params") or {})}
+                except AppServerRequestError as error:
+                    answer = {"error": {"code": -32603, "message": str(error)}}
+            self.send({"id": item["id"], **answer})
             if time.monotonic() >= deadline:
                 raise TimeoutError("Codex app-server did not respond")
 

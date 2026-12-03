@@ -12,6 +12,7 @@ from agent_harness.protocol import hub_advertisement
 from agent_harness.common import REASONING_LEVELS, read_json, write_json
 from agent_harness.execution_approvals import execution_decisions, valid_execution_digest
 from agent_harness.health import report as health_report
+from agent_harness.native_approvals import device_request as native_approval_request
 from agent_harness.usage import execution_telemetry
 
 TERMINAL = {
@@ -80,7 +81,8 @@ class PullBackend:
             "JOIN agents a ON a.id=p.agent_id JOIN nodes n ON n.name=a.node "
             "JOIN project_users m ON m.project_id=p.project_id AND m.user_id=p.owner_id "
             "WHERE t.job=? AND t.agent_id=? AND p.agent_id=t.agent_id AND p.project_id=t.project_id "
-            "AND a.project_id=p.project_id AND a.node=p.node AND a.owner_id=p.owner_id AND n.owner_id=p.owner_id",
+            "AND a.project_id=p.project_id AND a.node=p.node AND a.owner_id=p.owner_id AND n.owner_id=p.owner_id "
+            "AND (a.executor IS NULL OR a.executor<>'codex')",
             (job_id, agent_id),
         ).fetchone()
 
@@ -199,6 +201,7 @@ class PullBackend:
                 "agent_attachment_approval_v1",
                 "project_action_tools_v1",
                 "project_file_delivery_v1",
+                "codex_native_approvals_v1",
             ],
             "owner_commands": commands,
             "node": device["node"],
@@ -510,9 +513,9 @@ class PullBackend:
                 controls = OwnerBackend.__new__(OwnerBackend)
                 controls.store = self.store
                 return controls.report(db, device, data["id"], data["state"], data["result"])
-            if path == "/api/device/project-tool":
-                from agent_harness.coordinator import Coordinator
-
+            if path in {"/api/device/project-tool", "/api/device/native-approval"}:
+                if not isinstance(data.get("job_id"), str):
+                    raise PermissionError("无效的任务租约")
                 job = db.execute("SELECT * FROM pull_jobs WHERE id=?", (data.get("job_id"),)).fetchone()
                 if (
                     not job
@@ -522,6 +525,10 @@ class PullBackend:
                     or not hmac.compare_digest(data["lease_id"], job["lease_id"])
                 ):
                     raise PermissionError("无效的任务租约")
+                if path == "/api/device/native-approval":
+                    return native_approval_request(self.store, db, job, device, data)
+                from agent_harness.coordinator import Coordinator
+
                 result = Coordinator(self.store, self).submit_project_tool(db, job, data.get("action"))
                 return {"result": result}
             if path == "/api/device/report":
@@ -623,6 +630,14 @@ class PullBackend:
                         db, [device["owner_id"]], "approval", self._job_binding(db, row)["project_id"]
                     )
                 if state in TERMINAL:
+                    closed = db.execute(
+                        "UPDATE native_approvals SET state='cancelled',decided_at=? WHERE job_id=? AND state='pending'",
+                        (time.time(), row["id"]),
+                    )
+                    if closed.rowcount:
+                        self.store.emit_account_event(
+                            db, [device["owner_id"]], "permission", self._job_binding(db, row)["project_id"]
+                        )
                     db.execute(
                         "UPDATE attachment_approvals SET state='closed',updated_at=? WHERE job_id=?",
                         (time.time(), row["id"]),
@@ -659,12 +674,14 @@ class PullBackend:
                 raise ValueError("无效的本机权限")
             name = b.get("name", backend)
             model = b.get("model", "")
+            executor = b.get("executor")
             effort = b.get("effort", "medium")
             timeout = b.get("timeout", 120)
             if (
                 not all(isinstance(x, str) and 1 <= len(x) <= 120 for x in (name, model, effort))
                 or not isinstance(timeout, int)
                 or not 1 <= timeout <= 86400
+                or executor not in (None, "codex", "dsh")
             ):
                 raise ValueError("无效的本机设置摘要")
             old = db.execute(
@@ -717,12 +734,23 @@ class PullBackend:
             enabled = int(agent not in removed_project_agents and bool(b.get("enabled", False)))
             if old:
                 db.execute(
-                    "UPDATE agents SET name=?,model=?,effort=?,timeout=?,enabled=?,configuring=? WHERE id=?",
-                    (name, model, effort, timeout, enabled, int(agent in pending_project_agents), agent),
+                    "UPDATE agents SET name=?,model=?,effort=?,timeout=?,enabled=?,configuring=?,"
+                    "executor=coalesce(?,executor) WHERE id=?",
+                    (
+                        name,
+                        model,
+                        effort,
+                        timeout,
+                        enabled,
+                        int(agent in pending_project_agents),
+                        b.get("executor"),
+                        agent,
+                    ),
                 )
             else:
                 db.execute(
-                    "INSERT INTO agents(id,project_id,name,owner_id,node,backend_project,model,effort,timeout,enabled) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO agents(id,project_id,name,owner_id,node,backend_project,model,effort,timeout,enabled,executor) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         agent,
                         project,
@@ -734,6 +762,7 @@ class PullBackend:
                         effort,
                         timeout,
                         enabled,
+                        b.get("executor"),
                     ),
                 )
             db.execute(
