@@ -12,7 +12,7 @@ from pathlib import Path
 
 from agent_harness.storage import migrate_database
 from agent_harness.health import HealthCode, component, normalize_exception, report
-from agent_harness.run_history import run_details, task_run_details
+from agent_harness.run_history import run_details, task_run_fields
 
 
 MAX_EVENTS_PER_ACCOUNT = 512
@@ -95,7 +95,9 @@ class Store:
             or request.get("scope") not in (None, "full_access")
         ):
             return
-        if db.execute("SELECT 1 FROM agents WHERE id=? AND executor='codex'", (agent["id"],)).fetchone():
+        if db.execute(
+            "SELECT 1 FROM agents WHERE id=? AND (executor='codex' OR dsh_native_approvals<>0)", (agent["id"],)
+        ).fetchone():
             return
         reason = request["reason"].strip()[:12000]
         owner = agent["owner_id"]
@@ -155,8 +157,8 @@ class Store:
             ):
                 raise PermissionError("此 Agent 的执行机器已变更")
             if approve:
-                if agent["executor"] == "codex":
-                    raise ValueError("Codex 需要从当前操作发起新的审批")
+                if agent["executor"] == "codex" or agent["dsh_native_approvals"]:
+                    raise ValueError("此执行器需要对当前操作单独审批")
                 if not agent["enabled"]:
                     raise ValueError("只能批准已启用的 Agent 续跑")
                 source = db.execute(
@@ -1439,12 +1441,15 @@ class Store:
                     r["id"]: {
                         "id": r["id"],
                         "agent_id": r["agent_id"],
-                        "state": "cancelled" if r["executor"] == "codex" and r["state"] == "pending" else r["state"],
+                        "state": "cancelled"
+                        if r["state"] == "pending" and (r["executor"] == "codex" or r["dsh_native_approvals"])
+                        else r["state"],
                         "reason": r["reason"],
                         "task_id": r["continuation_task_id"],
                     }
                     for r in db.execute(
-                        "SELECT r.*,a.executor FROM permission_requests r LEFT JOIN agents a ON a.id=r.agent_id "
+                        "SELECT r.*,a.executor,a.dsh_native_approvals "
+                        "FROM permission_requests r LEFT JOIN agents a ON a.id=r.agent_id "
                         "WHERE r.project_id=? AND r.owner_id=?",
                         (project, user),
                     )
@@ -1548,7 +1553,7 @@ class Store:
                 if not self.task_visible_to_human(db, item, user):
                     continue
                 item["trace"] = trace_cache.get(item["id"]) or self.task_trace_for_human(db, item, user)
-                item["run_details"] = task_run_details(db, item["job"])
+                item.update(task_run_fields(db, item))
                 item["can_cancel"] = (
                     item["state"] in ACTIVE_TASK_STATES
                     and not item["cancel_requested"]

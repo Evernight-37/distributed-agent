@@ -1,4 +1,4 @@
-"""One-use decisions for live, native Codex operations."""
+"""One-use decisions for live operations requested by an executor."""
 
 import json
 import re
@@ -7,6 +7,7 @@ import time
 
 APPROVAL_PREFIX = "native-permission-"
 APPROVAL_TTL = 300
+DSH_APPROVAL_FEATURE = "dsh_native_approvals_v1"
 
 # This check is shared by the device endpoint, the human decision, and the
 # read-side views. A private turn may disclose its operation only to its owner.
@@ -20,7 +21,10 @@ LIVE_JOB = """
     JOIN pull_bindings b ON b.agent_id=a.id
     WHERE j.kind='task' AND j.state IN ('claimed','running') AND j.cancel_requested=0
       AND t.state IN ('starting','running') AND t.cancel_requested=0
-      AND a.executor='codex' AND a.enabled=1 AND a.configuring=0
+      AND (
+        (a.executor='codex' AND j.dsh_native_approvals=0) OR
+        (a.executor='dsh' AND a.dsh_native_approvals=1 AND j.dsh_native_approvals=1)
+      ) AND a.enabled=1 AND a.configuring=0
       AND CASE WHEN json_valid(t.contract) THEN
         json_extract(t.contract,'$.reply_to')=a.owner_id OR (
           json_extract(t.contract,'$.reply_to') IS NULL AND coalesce(json_extract(t.contract,'$.private_turn'),0)=0
@@ -46,13 +50,13 @@ APPROVAL_VIEW = f"""
 
 def operation_json(value):
     if not isinstance(value, dict) or value.get("kind") not in ("command", "file"):
-        raise ValueError("无效的 Codex 操作申请")
+        raise ValueError("无效的操作申请")
     text_lengths = {"item_id": 512, "command": 16000, "cwd": 2048, "reason": 4000, "grant_root": 2048}
     if set(value) - (text_lengths.keys() | {"kind", "network", "additional_permissions", "changes"}):
-        raise ValueError("Codex 操作申请包含未知字段")
+        raise ValueError("操作申请包含未知字段")
     for key, limit in text_lengths.items():
         if key in value and (not isinstance(value[key], str) or not 1 <= len(value[key].strip()) <= limit):
-            raise ValueError("Codex 操作申请的描述无效")
+            raise ValueError("操作申请的描述无效")
     if not value.get("item_id") or (value["kind"] == "command" and not (value.get("command") or value.get("network"))):
         raise ValueError("申请必须指明具体操作")
     network = value.get("network")
@@ -61,35 +65,42 @@ def operation_json(value):
         or set(network) != {"host", "protocol"}
         or not all(isinstance(part, str) and 1 <= len(part) <= 512 for part in network.values())
     ):
-        raise ValueError("Codex 联网申请的目标无效")
+        raise ValueError("联网申请的目标无效")
     for optional, expected_type in (("additional_permissions", dict), ("changes", list)):
         if optional in value and not isinstance(value[optional], expected_type):
-            raise ValueError("Codex 操作申请的范围无效")
+            raise ValueError("操作申请的范围无效")
     changes = value.get("changes", [])
     if value["kind"] == "file" and (not changes or not all(isinstance(path, str) and path.strip() for path in changes)):
         raise ValueError("文件申请必须提供待修改的文件")
     encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(encoded.encode("utf-8")) > 32000:
-        raise ValueError("Codex 操作申请过长")
+        raise ValueError("操作申请过长")
     return encoded
 
 
 def _set_state(store, db, row, state, when):
     db.execute("UPDATE native_approvals SET state=?,decided_at=? WHERE id=?", (state, when, row["id"]))
     store.emit_account_event(db, [row["owner_id"]], "permission", row["project_id"])
+    _emit_task_event(store, db, row["source_task_id"])
+
+
+def _emit_task_event(store, db, task_id):
+    task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    if task:
+        store.emit_task_event(db, task)
 
 
 def device_request(store, db, job, device, data):
     approval_id = data.get("approval_id")
     cancel = data.get("cancel", False)
     if not isinstance(approval_id, str) or not re.fullmatch(r"[0-9a-f]{32}", approval_id) or type(cancel) is not bool:
-        raise ValueError("无效的 Codex 审批标识")
+        raise ValueError("无效的操作审批标识")
     approval_id = APPROVAL_PREFIX + approval_id
     operation = operation_json(data.get("operation"))
     now = time.time()
     same_node = (job["id"], device["node"], device["owner_id"])
     live = db.execute(
-        "SELECT t.id AS source_task_id,a.project_id,a.id AS agent_id,a.name "
+        "SELECT t.id AS source_task_id,a.project_id,a.id AS agent_id,a.name,a.executor "
         + LIVE_JOB
         + " AND j.id=? AND j.node=? AND a.owner_id=?",
         same_node,
@@ -97,7 +108,7 @@ def device_request(store, db, job, device, data):
     row = db.execute("SELECT * FROM native_approvals WHERE id=?", (approval_id,)).fetchone()
     if row:
         if (row["job_id"], row["node"], row["owner_id"]) != same_node or row["operation"] != operation:
-            raise PermissionError("Codex 申请标识已经绑定其他操作")
+            raise PermissionError("申请标识已经绑定其他操作")
         if row["state"] == "pending" and (cancel or not live or now >= row["expires_at"]):
             _set_state(store, db, row, "cancelled", now)
             return {"decision": "cancelled"}
@@ -120,17 +131,19 @@ def device_request(store, db, job, device, data):
             now + APPROVAL_TTL,
         ),
     )
+    executor = "DSH" if live["executor"] == "dsh" else "Codex"
     store._message(
         db,
         live["project_id"],
         "scheduler",
         "system",
-        f"「{live['name']}」申请批准一项 Codex 操作。",
+        f"「{live['name']}」申请批准一项 {executor} 操作。",
         recipient=device["owner_id"],
         causal_task="permission-request:" + approval_id,
         conversation_id=store._pair_conversation("human_agent", device["owner_id"], live["agent_id"]),
     )
     store.emit_account_event(db, [device["owner_id"]], "permission", live["project_id"])
+    _emit_task_event(store, db, live["source_task_id"])
     return {"decision": "pending"}
 
 

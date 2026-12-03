@@ -12,7 +12,7 @@ from agent_harness.protocol import hub_advertisement
 from agent_harness.common import REASONING_LEVELS, read_json, write_json
 from agent_harness.execution_approvals import execution_decisions, valid_execution_digest
 from agent_harness.health import report as health_report
-from agent_harness.native_approvals import device_request as native_approval_request
+from agent_harness.native_approvals import DSH_APPROVAL_FEATURE, device_request as native_approval_request
 from agent_harness.usage import execution_telemetry
 
 TERMINAL = {
@@ -82,7 +82,7 @@ class PullBackend:
             "JOIN project_users m ON m.project_id=p.project_id AND m.user_id=p.owner_id "
             "WHERE t.job=? AND t.agent_id=? AND p.agent_id=t.agent_id AND p.project_id=t.project_id "
             "AND a.project_id=p.project_id AND a.node=p.node AND a.owner_id=p.owner_id AND n.owner_id=p.owner_id "
-            "AND (a.executor IS NULL OR a.executor<>'codex')",
+            "AND (a.executor IS NULL OR a.executor<>'codex') AND a.dsh_native_approvals=0",
             (job_id, agent_id),
         ).fetchone()
 
@@ -170,6 +170,7 @@ class PullBackend:
                     "kind": row["kind"],
                     "agent_id": row["agent_id"],
                     **self._job_binding(db, row),
+                    **({"dsh_native_approvals": True} if row["dsh_native_approvals"] else {}),
                     "request": request,
                 }
             )
@@ -202,6 +203,7 @@ class PullBackend:
                 "project_action_tools_v1",
                 "project_file_delivery_v1",
                 "codex_native_approvals_v1",
+                DSH_APPROVAL_FEATURE,
             ],
             "owner_commands": commands,
             "node": device["node"],
@@ -629,12 +631,16 @@ class PullBackend:
                     self.store.emit_account_event(
                         db, [device["owner_id"]], "approval", self._job_binding(db, row)["project_id"]
                     )
+                task_status_changed = (previous.get("local_status") == "workspace_busy") != (
+                    result.get("local_status") == "workspace_busy"
+                )
                 if state in TERMINAL:
                     closed = db.execute(
                         "UPDATE native_approvals SET state='cancelled',decided_at=? WHERE job_id=? AND state='pending'",
                         (time.time(), row["id"]),
                     )
                     if closed.rowcount:
+                        task_status_changed = True
                         self.store.emit_account_event(
                             db, [device["owner_id"]], "permission", self._job_binding(db, row)["project_id"]
                         )
@@ -642,6 +648,12 @@ class PullBackend:
                         "UPDATE attachment_approvals SET state='closed',updated_at=? WHERE job_id=?",
                         (time.time(), row["id"]),
                     )
+                if row["kind"] == "task" and task_status_changed:
+                    task = db.execute(
+                        "SELECT * FROM tasks WHERE job=? AND agent_id=?", (row["id"], row["agent_id"])
+                    ).fetchone()
+                    if task:
+                        self.store.emit_task_event(db, task)
                 return {"ok": True}
             raise ValueError("未知机器接口")
 
@@ -675,6 +687,7 @@ class PullBackend:
             name = b.get("name", backend)
             model = b.get("model", "")
             executor = b.get("executor")
+            native_approvals = b.get("native_approvals", False)
             effort = b.get("effort", "medium")
             timeout = b.get("timeout", 120)
             if (
@@ -682,6 +695,8 @@ class PullBackend:
                 or not isinstance(timeout, int)
                 or not 1 <= timeout <= 86400
                 or executor not in (None, "codex", "dsh")
+                or type(native_approvals) is not bool
+                or (native_approvals and executor != "dsh")
             ):
                 raise ValueError("无效的本机设置摘要")
             old = db.execute(
@@ -732,10 +747,12 @@ class PullBackend:
         ) in prepared:
             agent = old["id"] if old else uid("agent")
             enabled = int(agent not in removed_project_agents and bool(b.get("enabled", False)))
+            # An outdated receiver cannot reopen whole-turn grants for a binding that used the SDK.
+            native_approvals = 1 if b.get("native_approvals") else (2 if old and old["dsh_native_approvals"] else 0)
             if old:
                 db.execute(
                     "UPDATE agents SET name=?,model=?,effort=?,timeout=?,enabled=?,configuring=?,"
-                    "executor=coalesce(?,executor) WHERE id=?",
+                    "executor=coalesce(?,executor),dsh_native_approvals=? WHERE id=?",
                     (
                         name,
                         model,
@@ -744,13 +761,20 @@ class PullBackend:
                         enabled,
                         int(agent in pending_project_agents),
                         b.get("executor"),
+                        native_approvals,
                         agent,
                     ),
                 )
+                if old["dsh_native_approvals"] == 1 and native_approvals == 2:
+                    db.execute(
+                        "UPDATE pull_jobs SET cancel_requested=1 WHERE agent_id=? AND dsh_native_approvals=1 "
+                        "AND state IN ('queued','claimed','running','unknown')",
+                        (agent,),
+                    )
             else:
                 db.execute(
-                    "INSERT INTO agents(id,project_id,name,owner_id,node,backend_project,model,effort,timeout,enabled,executor) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO agents(id,project_id,name,owner_id,node,backend_project,model,effort,timeout,enabled,executor,dsh_native_approvals) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         agent,
                         project,
@@ -763,6 +787,7 @@ class PullBackend:
                         timeout,
                         enabled,
                         b.get("executor"),
+                        native_approvals,
                     ),
                 )
             db.execute(
@@ -791,7 +816,8 @@ class PullBackend:
         if not agent["enabled"]:
             raise PermissionError("机器所有者未启用本机授权")
         db.execute(
-            "INSERT INTO pull_jobs(id,node,agent_id,kind,request,state,lease_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO pull_jobs(id,node,agent_id,kind,request,state,lease_id,created_at,dsh_native_approvals) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
             (
                 job,
                 agent["node"],
@@ -801,6 +827,7 @@ class PullBackend:
                 "queued",
                 secrets.token_urlsafe(24),
                 time.time(),
+                int(kind == "task" and agent["executor"] == "dsh" and agent["dsh_native_approvals"] == 1),
             ),
         )
 

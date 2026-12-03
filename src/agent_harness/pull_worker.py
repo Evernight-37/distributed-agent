@@ -29,6 +29,7 @@ from agent_harness.broker_transport import broker_opener
 from agent_harness import codex_approvals, executors
 from agent_harness.execution_approvals import execution_digest, valid_execution_digest
 from agent_harness.health import HealthCode, component, report
+from agent_harness.native_approvals import DSH_APPROVAL_FEATURE
 from agent_harness.usage import execution_telemetry
 from agent_harness.workspace_ownership import DIRTY_WORKTREE
 
@@ -458,6 +459,25 @@ class Connector:
             write_json(self.root / "local-policy.json", {"bindings": bindings})
         return binding
 
+    def _dsh_supports_native_approvals(self):
+        record = self.root / "executor.json"
+        try:
+            stamp = record.stat().st_mtime
+        except OSError:
+            stamp = 0.0
+        cached = getattr(self, "_dsh_approval_cache", None)
+        now = time.monotonic()
+        if cached and cached[0] == stamp and now - cached[1] < 120:
+            return cached[2]
+        try:
+            status = executors.status_of(self.root, executors.DSH)
+            version = tuple(map(int, status.get("version", "").split(".")))
+            supported = status.get("found") is True and len(version) == 3 and version >= (0, 2, 2)
+        except (OSError, ValueError, AttributeError):
+            supported = False
+        self._dsh_approval_cache = (stamp, now, supported)
+        return supported
+
     def advertisements(self):
         result = []
         for binding in self.bindings():
@@ -476,6 +496,8 @@ class Connector:
             item["name"] = binding.get("name", binding["backend_project"])
             if executor := executors.model_kind(self.root, binding["model"]):
                 item["executor"] = executor
+                if executor == executors.DSH and self._dsh_supports_native_approvals():
+                    item["native_approvals"] = True
             item["templates"] = list(
                 read_json(
                     self.root / "projects" / binding["backend_project"] / "execution_templates.json",
@@ -804,9 +826,9 @@ class Connector:
                     result = {key: value for key, value in result.items() if key != "delivery"}
             write_json(result_path, result)
 
-    def _service_codex_approvals(self, receipt, cancelled):
+    def _service_native_approvals(self, receipt, cancelled):
         job = receipt["job"]
-        if not receipt.get("codex_native_approvals") or job["kind"] != "task":
+        if job["kind"] != "task" or not (receipt.get("codex_native_approvals") or receipt.get("dsh_native_approvals")):
             return
         directory = self._project_tool_directory(receipt)
         if directory is None:
@@ -895,6 +917,7 @@ class Connector:
         *,
         project_archived=False,
         codex_native_approvals=False,
+        dsh_native_approvals=False,
     ):
         job = receipt["job"]
         request = job["request"]
@@ -903,6 +926,8 @@ class Connector:
         if receipt["phase"] == "terminal":
             return receipt
         receipt["project_archived"] = project_archived
+        if receipt.get("dsh_native_approvals") and not dsh_native_approvals:
+            cancelled = True
         try:
             execution = job["kind"] == "execution"
             if job["kind"] not in {"task", "execution"}:
@@ -941,9 +966,19 @@ class Connector:
                         or context.get("project", {}).get("id") != job["project_id"]
                     ):
                         raise ValueError("Assignment identity does not match its local binding")
+                    executor_kind = executors.model_kind(self.root, binding["model"])
+                    use_dsh_sdk = job.get("dsh_native_approvals") is True
+                    if use_dsh_sdk and (
+                        not dsh_native_approvals
+                        or executor_kind != executors.DSH
+                        or not self._dsh_supports_native_approvals()
+                    ):
+                        raise PermissionError("This task requires a compatible DSH SDK approval connection")
                     if "full_access" in (context.get("grants") or []):
-                        if executors.model_kind(self.root, binding["model"]) == executors.CODEX:
-                            raise PermissionError("Codex requires approval for each operation")
+                        if executor_kind == executors.CODEX or (
+                            executor_kind == executors.DSH and self._dsh_supports_native_approvals()
+                        ):
+                            raise PermissionError("This executor requires approval for each operation")
                         approval = context.get("permission_request_id")
                         continuation = context.get("approved_continuation")
                         if (
@@ -960,8 +995,9 @@ class Connector:
                     receipt["project_tools"] = bool(project_tools)
                     receipt["project_file_delivery"] = bool(project_tools and project_file_delivery)
                     receipt["codex_native_approvals"] = bool(
-                        codex_native_approvals and executors.model_kind(self.root, binding["model"]) == executors.CODEX
+                        codex_native_approvals and executor_kind == executors.CODEX
                     )
+                    receipt["dsh_native_approvals"] = use_dsh_sdk
                     write_json(path, receipt)
                     contract = {
                         "stage": stage,
@@ -972,6 +1008,7 @@ class Connector:
                         "project_tools": bool(project_tools),
                         "project_file_delivery": receipt["project_file_delivery"],
                         "codex_native_approvals": receipt["codex_native_approvals"],
+                        "dsh_native_approvals": use_dsh_sdk,
                     }
                     try:
                         self.executor(
@@ -1067,7 +1104,7 @@ class Connector:
                 )
                 receipt["phase"] = "terminal" if result.get("status") in TERMINAL else "running"
                 if not execution:
-                    self._service_codex_approvals(
+                    self._service_native_approvals(
                         receipt, cancelled or project_archived or receipt["phase"] == "terminal"
                     )
                 receipt["result"] = {
@@ -1116,7 +1153,7 @@ class Connector:
         # leave a model waiting for its Hub result for the full poll interval.
         active_tools = any(
             (row := read_json(path, {})).get("phase") == "running"
-            and (row.get("project_tools") or row.get("codex_native_approvals"))
+            and (row.get("project_tools") or row.get("codex_native_approvals") or row.get("dsh_native_approvals"))
             and (row.get("job") or {}).get("kind") == "task"
             for path in (self.root / "pull-receipts").glob("*.json")
         )
@@ -1188,6 +1225,7 @@ class Connector:
                         project_file_delivery="project_file_delivery_v1" in features,
                         project_archived=job.get("project_id") in archived_projects,
                         codex_native_approvals=codex_approvals.FEATURE in features,
+                        dsh_native_approvals=DSH_APPROVAL_FEATURE in features,
                     )
                 if receipt["phase"] in {"terminal", "waiting_attachment_approval"}:
                     from agent_harness.agent_attachments import prepare_reply

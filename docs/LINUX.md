@@ -51,7 +51,7 @@ cd Foolship-linux
 ./foolship codex path detect
 ```
 
-`executor set` 写的是机器级默认执行器。桌面端的 **设置 → 本机可用模型** 维护按模型分派的表。选择 `dsh` 时，接收端用 `dsh --profile headless` 执行任务。有本机 DeepSeek 账户授权时，默认复用该账户。显式配置的供应商仍然优先，DeepSeek API 也可使用 `DEEPSEEK_API_KEY` 或 DeepSeek Harness Models 页面保存的密钥。此时 `codex path` 管理当前执行器的程序路径。
+`executor set` 写的是机器级默认执行器。桌面端的 **设置 → 本机可用模型** 维护按模型分派的表。支持逐项审批的 DSH 使用 `dsh --profile sdk`，旧版继续用 `headless`。有本机 DeepSeek 账户授权时，默认复用该账户。显式配置的供应商仍然优先，DeepSeek API 也可使用 `DEEPSEEK_API_KEY` 或 DeepSeek Harness Models 页面保存的密钥。此时 `codex path` 管理当前执行器的程序路径。
 
 `executor mcp` 对应桌面设置里的“在 DeepSeek Harness 中使用协作”：它把 stdio MCP 服务登记进 DeepSeek Harness 的 home 补丁层，只增删 Foolship 自己标记的两行，并在写后用 `dsh --profile headless --dump-config` 验证、失败即回滚。
 

@@ -8,6 +8,7 @@ import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -74,8 +75,19 @@ class AppServer:
     """One private stdio app-server process owned by a local worker manager."""
 
     def __init__(
-        self, command, cwd, env, stderr, *, initialize_timeout=20, request_handlers=None, deferred_requests=()
+        self,
+        command,
+        cwd,
+        env,
+        stderr,
+        *,
+        initialize_timeout=20,
+        request_handlers=None,
+        deferred_requests=(),
+        initialize_params=None,
     ):
+        self.sdk = initialize_params is not None
+        self.name = "DSH SDK" if self.sdk else "Codex app-server"
         self.process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -84,6 +96,7 @@ class AppServer:
             stdout=subprocess.PIPE,
             stderr=stderr,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            start_new_session=self.sdk and os.name != "nt",
         )
         self.inbox = queue.Queue()
         self.pending = []
@@ -93,9 +106,11 @@ class AppServer:
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         try:
-            self.call(
+            self.initialization = self.call(
                 "initialize",
-                {
+                initialize_params
+                if self.sdk
+                else {
                     "clientInfo": {
                         "name": "distributed_foolship",
                         "title": "Distributed Foolship",
@@ -109,22 +124,29 @@ class AppServer:
                 },
                 initialize_timeout,
             )
-            self.send({"method": "initialized", "params": {}})
+            if not self.sdk:
+                self.send({"method": "initialized", "params": {}})
         except BaseException:
             self.close(timeout=1)
+            if self.sdk:
+                self.process.stdout.close()
             raise
 
     def _read(self):
         for line in self.process.stdout:
             try:
-                self.inbox.put(json.loads(line))
+                frame = json.loads(line)
             except ValueError:
                 continue
+            if isinstance(frame, dict):
+                self.inbox.put(frame)
         self.inbox.put(None)
 
     def send(self, message):
         if self.process.poll() is not None:
-            raise RuntimeError("Codex app-server exited")
+            raise RuntimeError(self.name + " exited")
+        if self.sdk:
+            message = {"jsonrpc": "2.0", **message}
         self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
         self.process.stdin.flush()
 
@@ -136,9 +158,9 @@ class AppServer:
             try:
                 item = self.inbox.get(timeout=max(0, deadline - time.monotonic()))
             except queue.Empty:
-                raise TimeoutError("Codex app-server did not respond") from None
+                raise TimeoutError(self.name + " did not respond") from None
             if item is None:
-                raise RuntimeError("Codex app-server disconnected")
+                raise RuntimeError(self.name + " disconnected")
             if "id" not in item or "method" not in item or item["method"] in self.deferred_requests:
                 return item
             # Reply immediately: the peer can wait for us before finishing our call.
@@ -152,19 +174,23 @@ class AppServer:
                     answer = {"error": {"code": -32603, "message": str(error)}}
             self.send({"id": item["id"], **answer})
             if time.monotonic() >= deadline:
-                raise TimeoutError("Codex app-server did not respond")
+                raise TimeoutError(self.name + " did not respond")
 
-    def call(self, method, params, timeout=30):
+    def request(self, method, params):
         request_id = self.next_id
         self.next_id += 1
         self.send({"id": request_id, "method": method, "params": params})
+        return request_id
+
+    def call(self, method, params, timeout=30):
+        request_id = self.request(method, params)
         deadline = time.monotonic() + timeout
         deferred = []
         try:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError("Codex app-server request timed out: " + method)
+                    raise TimeoutError(self.name + " request timed out: " + method)
                 try:
                     item = self.event(min(remaining, 1))
                 except TimeoutError:
@@ -172,7 +198,7 @@ class AppServer:
                 if item.get("id") == request_id and ("result" in item or "error" in item):
                     if "error" in item:
                         raise RuntimeError(
-                            "Codex app-server rejected " + method + ": " + str(item["error"].get("message", "error"))
+                            self.name + " rejected " + method + ": " + str(item["error"].get("message", "error"))
                         )
                     return item["result"]
                 deferred.append(item)
@@ -188,7 +214,20 @@ class AppServer:
             try:
                 self.process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                self.process.terminate()
+                if self.sdk and os.name == "nt":
+                    subprocess.run(
+                        ["taskkill.exe", "/PID", str(self.process.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10,
+                    )
+                elif self.sdk:
+                    try:
+                        os.killpg(self.process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    self.process.terminate()
                 try:
                     self.process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:

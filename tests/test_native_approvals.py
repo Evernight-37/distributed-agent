@@ -100,15 +100,81 @@ class NativeApprovalTests(unittest.TestCase):
             server = Mock()
             approvals = CodexApprovals(path, server, "thread", "turn", True)
             approvals.request(7, COMMAND, {"threadId": "thread", "turnId": "turn", "itemId": "first", "command": "pwd"})
-            receiver._service_codex_approvals(receipt, False)
+            receiver._service_native_approvals(receipt, False)
             approvals.poll()
             server.send.assert_not_called()
             card = self.card()
             self.assertEqual(card["operation"]["command"], "pwd")
             self.store.permission_decide(self.owner, self.project, card["id"], True)
-            receiver._service_codex_approvals(receipt, False)
+            receiver._service_native_approvals(receipt, False)
             approvals.poll()
             server.send.assert_called_once_with({"id": 7, "result": {"decision": "accept"}})
+
+    def test_task_wait_reason_is_shared_without_approval_details(self):
+        account = AccountBackend(self.store, self.backend)
+
+        def report(local_status):
+            self.backend.device_api(
+                "/api/device/report",
+                {
+                    "job_id": self.job["id"],
+                    "lease_id": self.job["lease_id"],
+                    "state": "running",
+                    "result": {"local_status": local_status, "requested_model": "gpt-5.6-sol"},
+                },
+                self.token,
+            )
+
+        def task_for_peer():
+            result = account._operation(self.peer, None, "task-status", {"project": self.project, "task": self.task})
+            view = self.store.project_view(self.peer, self.project)
+            task = next(item for item in view["tasks"] if item["id"] == self.task)
+            self.assertEqual(result["result"].get("wait_reason"), task.get("wait_reason"))
+            self.assertFalse(any("permission_request" in message for message in view["messages"]))
+            self.assertNotIn(self.operation["command"], str(task))
+            self.assertNotIn("operation", task)
+            return task
+
+        cursor = self.store.event_cursor(self.peer)
+        report("workspace_busy")
+        self.assertGreater(self.store.event_cursor(self.peer), cursor)
+        self.assertEqual(task_for_peer()["wait_reason"], "workspace_busy")
+        cursor = self.store.event_cursor(self.peer)
+        report("running")
+        self.assertGreater(self.store.event_cursor(self.peer), cursor)
+        self.assertNotIn("wait_reason", task_for_peer())
+        cursor = self.store.event_cursor(self.peer)
+        self.assertEqual(self.request(), "pending")
+        self.assertGreater(self.store.event_cursor(self.peer), cursor)
+        waiting = task_for_peer()
+        self.assertEqual(waiting["wait_reason"], "machine_approval")
+        self.assertIn(waiting["state"], {"starting", "running"})
+        self.assertEqual(waiting["run_details"]["requested_model"], "gpt-5.6-sol")
+        cursor = self.store.event_cursor(self.peer)
+        self.store.permission_decide(self.owner, self.project, self.card()["id"], True)
+        self.assertGreater(self.store.event_cursor(self.peer), cursor)
+        self.assertNotIn("wait_reason", task_for_peer())
+
+    def test_dsh_native_history_retires_pending_continuation_approval(self):
+        with self.store.connect() as db:
+            db.execute("UPDATE agents SET executor='dsh' WHERE id=?", (self.agent,))
+            db.execute("UPDATE tasks SET state='needs_review',processed=1 WHERE id=?", (self.task,))
+            agent = db.execute("SELECT * FROM agents WHERE id=?", (self.agent,)).fetchone()
+            task = db.execute("SELECT * FROM tasks WHERE id=?", (self.task,)).fetchone()
+            self.store.post_permission_request(db, self.project, agent, task, {"reason": "Old continuation"})
+        old_card = self.card()
+        self.assertEqual(old_card["state"], "pending")
+        account = AccountBackend(self.store, self.backend)
+        for advertised in (1, 2):
+            with self.subTest(advertised=advertised):
+                with self.store.connect() as db:
+                    db.execute("UPDATE agents SET dsh_native_approvals=? WHERE id=?", (advertised, self.agent))
+                self.assertEqual(self.card()["state"], "cancelled")
+                self.assertEqual(
+                    account._mcp_approvals(self.owner, self.project, ["collaboration.task"])["requests"], []
+                )
+                with self.assertRaisesRegex(ValueError, "对当前操作单独审批"):
+                    self.store.permission_decide(self.owner, self.project, old_card["id"], True)
 
     def test_approval_is_private_bound_and_creates_no_continuation(self):
         with self.assertRaises(PermissionError):
@@ -145,12 +211,14 @@ class NativeApprovalTests(unittest.TestCase):
         card = self.card()
         with patch("agent_harness.native_approvals.time.time", return_value=card["expires_at"] + 1):
             self.assertEqual(self.card()["state"], "cancelled")
+            self.assertNotIn("wait_reason", self.store.project_view(self.owner, self.project)["tasks"][0])
             self.assertEqual(
                 self.store.permission_decide(self.owner, self.project, card["id"], True)["state"], "cancelled"
             )
             self.assertEqual(self.request(), "cancelled")
         self.assertEqual(self.request(approval_id=secrets.token_hex(16)), "pending")
         self.store.cancel_task(self.owner, self.project, self.task)
+        self.assertNotIn("wait_reason", self.store.project_view(self.owner, self.project)["tasks"][0])
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM native_approvals WHERE state='pending'").fetchone()[0], 0)
 

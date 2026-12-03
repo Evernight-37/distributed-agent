@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -1313,7 +1314,7 @@ def is_chat_context(context):
     )
 
 
-def managed_prompt(config, thread_id, policy, *, project_tools, file_delivery, inbound=(), codex_approvals=None):
+def managed_prompt(config, thread_id, policy, *, project_tools, file_delivery, inbound=(), native_approvals=None):
     """Render the model input only. Authorization and file handling use the original contract."""
     context = contract_spec(config)
     chat = is_chat_context(context)
@@ -1327,11 +1328,11 @@ def managed_prompt(config, thread_id, policy, *, project_tools, file_delivery, i
     first = not prior if chat else not thread_id
     rules = reply_rules(policy, first, project_tools=project_tools, file_delivery=file_delivery)
     sections = [rules]
-    if codex_approvals is True:
+    if native_approvals is True:
         sections.append(
-            "If a specific command or file edit needs more access, use Codex's native tool approval for that operation."
+            "If a specific command or file edit needs more access, use the executor's native approval for that operation."
         )
-    elif codex_approvals is None:
+    elif native_approvals is None:
         sections.append(
             'If this task needs extra execution permissions, put request:{"reason": "..."} in the reply. The machine owner can approve one continuation of this task.'
         )
@@ -1429,7 +1430,6 @@ def run(job):
         login = codex_login_status(exe, ROOT, kind=kind, network=config["project"].get("network"))
         if not login["logged_in"]:
             raise RuntimeError(login["login_error"])
-        kind_hint = executors.kind_for(ROOT, config["project"].get("model"))
         policy = project_action_policy(config)
         from agent_harness.project_actions import tool_specs
 
@@ -1440,18 +1440,33 @@ def run(job):
             and not config.get("strict_guard")
             and bool(tool_specs(policy, file_delivery=file_delivery))
         )
-        if kind_hint == executors.DSH:
+        if kind == executors.DSH:
             (path / "foolship_reply.js").write_text(
                 foolship_reply_js(policy, project_tools=project_tools, file_delivery=file_delivery), encoding="utf-8"
             )
         command_project = dict(config["project"])
+        wrapper = json.loads(config["prompt"]) if command_project.get("local_control") else {}
         if command_project.get("local_control"):
-            command_project["_stage"] = json.loads(config["prompt"]).get("stage", "discuss")
+            command_project["_stage"] = wrapper.get("stage", "discuss")
+        sdk = (
+            kind == executors.DSH
+            and command_project.get("local_control")
+            and wrapper.get("dsh_native_approvals") is True
+        )
+        workspace = Path(command_project["remote_path"])
+        sdk_approvals = (
+            sdk
+            and not config.get("strict_guard")
+            and not path.resolve().is_relative_to(workspace.resolve())
+            and not path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+        )
         # Decide the turn's permissions BEFORE the executor command is built: the
         # DSH patch embeds the sandbox mode, so computing it later silently ran
         # every granted turn as workspace-write.
-        granted = contract_spec(config).get("grants") or []
+        granted = contract.get("grants") or []
         granted_full = "full_access" in granted
+        if sdk and granted_full:
+            raise PermissionError("DSH SDK requires approval for each operation")
         full_access = not command_project.get("local_control") or granted_full
         command_project["_full_access"] = bool(full_access)
         requested_model, actual_effort = executors.effective_request(ROOT, command_project, kind=kind)
@@ -1464,18 +1479,23 @@ def run(job):
             schema_path = path / "reply-schema.json"
             write_json(schema_path, reply_schema(policy, project_tools=project_tools))
         dsh_auth = local_auth.enter_context(executors.dsh_local_auth(ROOT)) if kind == executors.DSH else None
-        command = executors.command(
-            ROOT,
-            exe,
-            command_project,
-            config["thread_id"],
-            scratch=path,
-            managed=managed,
-            schema_path=schema_path,
-            kind=kind,
-            dsh_auth=dsh_auth,
-            **({"project_tools": True} if project_tools else {}),
-        )
+        if sdk:
+            command = executors.dsh_sdk_command(
+                ROOT, exe, command_project, path, auth=dsh_auth, approvals=sdk_approvals
+            )
+        else:
+            command = executors.command(
+                ROOT,
+                exe,
+                command_project,
+                config["thread_id"],
+                scratch=path,
+                managed=managed,
+                schema_path=schema_path,
+                kind=kind,
+                dsh_auth=dsh_auth,
+                **({"project_tools": True} if project_tools else {}),
+            )
         try:
             inbound = materialize_inbound(config, config["project"]["remote_path"])
         except Exception:
@@ -1488,6 +1508,7 @@ def run(job):
                 project_tools=project_tools,
                 file_delivery=file_delivery,
                 inbound=inbound,
+                **({"native_approvals": sdk_approvals} if sdk else {}),
             )
         else:
             sections = [PEER_RULES]
@@ -1513,130 +1534,157 @@ def run(job):
             kind=kind,
         )
         with (path / "stderr.log").open("wb") as error:
-            proc = subprocess.Popen(
-                command,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=error,
-                cwd=config["project"]["remote_path"],
-                env=env,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-                start_new_session=os.name != "nt",
-            )
-
-            def feed_prompt():
-                """Deliver the prompt through a pipe.
-
-                A redirected file handle does not survive a .cmd/.bat launcher on
-                Windows: cmd.exe consumes the handle, so the executor reads an
-                empty task. Both shipped launchers are batch files, so the prompt
-                is streamed from a thread instead.
-                """
-                try:
-                    with (path / "prompt.txt").open("rb") as source:
-                        while True:
-                            chunk = source.read(65536)
-                            if not chunk:
-                                break
-                            proc.stdin.write(chunk)
-                    proc.stdin.flush()
-                except (OSError, ValueError, AttributeError):
-                    pass
-                finally:
-                    try:
-                        proc.stdin.close()
-                    except (OSError, AttributeError):
-                        pass
-
-            state.update(
-                status="running",
-                started_at=now(),
-                codex_pid=proc.pid,
-                requested_model=requested_model,
-                reasoning_effort=config["project"]["effort"],
-                effective_reasoning_effort=actual_effort,
-                command=command,
-                thread_id=config["thread_id"],
-            )
-            write_json(path / "state.json", state)
-            feeder = threading.Thread(target=feed_prompt, daemon=True)
-            feeder.start()
             seen = []
             reports = []
             reader_errors = []
+            reader_alive = False
+
+            def started(pid):
+                state.update(
+                    status="running",
+                    started_at=now(),
+                    codex_pid=pid,
+                    requested_model=requested_model,
+                    reasoning_effort=config["project"]["effort"],
+                    effective_reasoning_effort=actual_effort,
+                    command=command,
+                    thread_id=config["thread_id"],
+                )
+                write_json(path / "state.json", state)
+
+            def observe(provider_event):
+                usage.observe(provider_event)
+                for event in executors.normalize(kind, provider_event):
+                    seen.append(event)
+                    if event["type"] == "thread.started":
+                        thread = event["thread_id"]
+                        state["thread_id"] = thread
+                        with lock(ROOT / "registry.lock"):
+                            write_json(
+                                directory / config.get("session_file", "session.json"),
+                                {"thread_id": thread, "last_job": job},
+                            )
+                        write_json(path / "state.json", state)
+                    if event["type"] == "item.completed" and event.get("item", {}).get("type") == "agent_message":
+                        reports.append(unfenced_report(event["item"].get("text", "")))
+                        (path / "report.txt").write_text(reports[-1], encoding="utf-8")
 
             def consume():
-                with (path / "events.jsonl").open("wb") as output:
-                    for raw in proc.stdout:
-                        output.write(raw)
-                        output.flush()
-                        for provider_event in events(raw.decode("utf-8", errors="replace")):
-                            usage.observe(provider_event)
-                            for event in executors.normalize(kind, provider_event):
-                                seen.append(event)
-                                if event["type"] == "thread.started":
-                                    thread = event["thread_id"]
-                                    state["thread_id"] = thread
-                                    with lock(ROOT / "registry.lock"):
-                                        write_json(
-                                            directory / config.get("session_file", "session.json"),
-                                            {"thread_id": thread, "last_job": job},
-                                        )
-                                    write_json(path / "state.json", state)
-                                if (
-                                    event["type"] == "item.completed"
-                                    and event.get("item", {}).get("type") == "agent_message"
-                                ):
-                                    reports.append(unfenced_report(event["item"].get("text", "")))
-                                    (path / "report.txt").write_text(reports[-1], encoding="utf-8")
-
-            def consume_guarded():
                 try:
-                    consume()
+                    with (path / "events.jsonl").open("wb") as output:
+                        for raw in proc.stdout:
+                            output.write(raw)
+                            output.flush()
+                            for provider_event in events(raw.decode("utf-8", errors="replace")):
+                                observe(provider_event)
                 except Exception as exc:
                     reader_errors.append(str(exc))
 
-            reader = threading.Thread(target=consume_guarded, daemon=True)
-            reader.start()
-            deadline = time.monotonic() + execution_timeout(config)
-            cancelled = timed_out = False
-            while proc.poll() is None:
-                cancelled = (path / "cancel.json").exists()
-                timed_out = time.monotonic() >= deadline
-                if cancelled or timed_out or reader_errors:
-                    if os.name == "nt":
-                        subprocess.run(
-                            ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=30,
-                        )
-                    else:
-                        import signal
+            if sdk:
+                from agent_harness import dsh_sdk
 
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    break
-                time.sleep(0.3)
-            code = proc.wait(timeout=30)
-            reader.join(timeout=30)
-            feeder.join(timeout=5)
-            if not reader.is_alive():
-                try:
-                    proc.stdout.close()
-                except (OSError, AttributeError):
-                    pass
+                thread = config["thread_id"]
+                with (path / "events.jsonl").open("w", encoding="utf-8") as output:
+
+                    def emit(event):
+                        output.write(json.dumps(event, ensure_ascii=False) + "\n")
+                        output.flush()
+                        observe(event)
+
+                    code, cancelled, timed_out = dsh_sdk.run(
+                        command,
+                        str(workspace),
+                        env,
+                        error,
+                        path,
+                        executors._dsh_session_id(thread) if thread else None,
+                        prompt,
+                        provider=dsh_auth[0],
+                        model=requested_model,
+                        effort=actual_effort,
+                        approvals=sdk_approvals,
+                        seconds=execution_timeout(config),
+                        start=started,
+                        emit=emit,
+                    )
+            else:
+                proc = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=error,
+                    cwd=str(workspace),
+                    env=env,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                    start_new_session=os.name != "nt",
+                )
+
+                def feed_prompt():
+                    # Windows batch launchers consume redirected file handles.
+                    try:
+                        with (path / "prompt.txt").open("rb") as source:
+                            while chunk := source.read(65536):
+                                proc.stdin.write(chunk)
+                        proc.stdin.flush()
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except (OSError, AttributeError):
+                            pass
+
+                started(proc.pid)
+                feeder = threading.Thread(target=feed_prompt, daemon=True)
+                feeder.start()
+                reader = threading.Thread(target=consume, daemon=True)
+                reader.start()
+                deadline = time.monotonic() + execution_timeout(config)
+                cancelled = timed_out = False
+                while proc.poll() is None:
+                    cancelled = (path / "cancel.json").exists()
+                    timed_out = time.monotonic() >= deadline
+                    if cancelled or timed_out or reader_errors:
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill.exe", "/PID", str(proc.pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=30,
+                            )
+                        else:
+                            import signal
+
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        break
+                    time.sleep(0.3)
+                code = proc.wait(timeout=30)
+                reader.join(timeout=30)
+                feeder.join(timeout=5)
+                reader_alive = reader.is_alive()
+                if not reader_alive:
+                    try:
+                        proc.stdout.close()
+                    except (OSError, AttributeError):
+                        pass
             state.update(
                 status=outcome(code, seen, cancelled, timed_out),
                 exit_code=code,
                 finished_at=now(),
-                effective_model=effective_model(state.get("thread_id"), state["started_at"], kind=kind),
+                effective_model=effective_model(state.get("thread_id"), state.get("started_at"), kind=kind),
             )
-            if reader.is_alive():
+            if reader_alive:
                 state.update(status="failed", error="Event reader did not drain")
             if reader_errors:
                 state.update(status="failed", error="Event reader failed: " + reader_errors[0])
-            if not reader.is_alive() and not reader_errors and (totals := usage.result()):
+            if not reader_alive and not reader_errors and (totals := usage.result()):
                 state["usage"] = totals
+            if (
+                sdk
+                and state["status"] == "failed"
+                and (failure := next((e.get("error") for e in reversed(seen) if e.get("error")), None))
+            ):
+                state["error"] = str(failure)[:2000]
             state["model_verified"] = bool(state.get("effective_model"))
             # The reply tool writes the structured answer itself; prefer it over
             # whatever prose the model also produced.

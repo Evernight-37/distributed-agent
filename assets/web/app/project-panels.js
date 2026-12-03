@@ -602,14 +602,10 @@ function projectRunEntry(view, entry, compact = false) {
     "No working Codex executable",
   )
     ? t("目标机器未找到 Codex CLI", "Codex CLI not found on the device")
-    : ["queued", "starting", "running"].includes(state) && who?.online === false
-      ? t("等待机器上线", "Waiting for the device to come online")
-      : "";
+    : "";
   const status =
-    entry.cancel_requested &&
-    ["queued", "starting", "running", "unknown"].includes(state)
-      ? t("等待接收端取消", "Waiting for the receiver to cancel")
-      : projectExecutionDisplayStatus(entry);
+    projectExecutionWaitStatus(entry, who) ||
+    projectExecutionDisplayStatus(entry);
   const title = entry.title || entry.template || entry.id;
   const row = el("div", "task project-inspector-row");
   row.append(

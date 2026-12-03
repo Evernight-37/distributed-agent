@@ -54,10 +54,10 @@ send(method='observed', params=receive())
                     "local_id": local_id,
                     "codex_native_approvals": True,
                 }
-                connector._service_codex_approvals(receipt, False)
+                connector._service_native_approvals(receipt, False)
                 approvals.poll()
                 self.assertEqual(len(approvals.pending), 1)
-                connector._service_codex_approvals(receipt, False)
+                connector._service_native_approvals(receipt, False)
                 sent = connector.transport.call_args.args
                 self.assertEqual(sent[1], "native-approval")
                 self.assertEqual(sent[2]["operation"]["command"], "echo harmless")

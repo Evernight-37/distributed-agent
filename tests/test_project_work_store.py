@@ -54,6 +54,25 @@ class ProjectWorkStoreTests(unittest.TestCase):
             task = db.execute("SELECT contract FROM tasks WHERE id=?", (scheduled[0]["task_id"],)).fetchone()[0]
             self.assertIn('"project_work_execution_id"', task)
 
+    def test_work_record_includes_live_wait_reason_from_its_execution(self):
+        _, worker = self.set_agents()
+        work = ProjectWork(self.store)
+        item = work.command(self.owner["id"], self.payload(worker))
+        with self.store.connect() as db:
+            execution = work.schedule(db)[0]
+            db.execute(
+                "INSERT INTO pull_jobs(id,node,agent_id,kind,request,state,lease_id,result,created_at) "
+                "VALUES('workspace-job','node',?,'task','{}','running','lease',?,1)",
+                (worker, '{"local_status":"workspace_busy"}'),
+            )
+            db.execute("UPDATE tasks SET job='workspace-job',state='running' WHERE id=?", (execution["task_id"],))
+            live = work._work_record(db, self.owner["id"], item["id"])["executions"][0]
+            self.assertEqual(live["wait_reason"], "workspace_busy")
+            self.assertNotIn("receiver_result", live)
+            db.execute("UPDATE pull_jobs SET state='failed' WHERE id='workspace-job'")
+            ended = work._work_record(db, self.owner["id"], item["id"])["executions"][0]
+            self.assertNotIn("wait_reason", ended)
+
     def test_admin_proposal_requires_exact_revision_and_rechecks_reference_audience(self):
         admin, worker = self.set_agents()
         source = self.store.message(self.owner["id"], self.project, "please prepare", mention_agent_id=admin)

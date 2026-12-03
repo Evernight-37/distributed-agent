@@ -359,7 +359,7 @@ class WarmManager:
             policy,
             project_tools=project_tools,
             file_delivery=file_delivery,
-            codex_approvals=native_approvals,
+            native_approvals=native_approvals,
         )
         (path / "prompt.txt").write_text(prompt, encoding="utf-8")
         if stage == "implement":

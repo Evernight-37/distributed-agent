@@ -229,6 +229,41 @@ function projectExecutionDisplayStatus(entry) {
   if (status === "待核对") return t("待核对", "Needs review");
   return status || projectExecutionStatus(entry.state || entry.status);
 }
+function projectExecutionWaitStatus(entry, agent) {
+  const state = entry.state || entry.status;
+  const active = ["queued", "starting", "running"].includes(state);
+  if (entry.cancel_requested && (active || state === "unknown"))
+    return t("等待接收端取消", "Waiting for the receiver to cancel");
+  if (!active) return "";
+  if (agent?.online === false)
+    return t("等待机器上线", "Waiting for the device to come online");
+  if (entry.wait_reason === "machine_approval")
+    return t(
+      "等待执行机器所有者审批",
+      "Waiting for the device owner to approve",
+    );
+  if (entry.wait_reason === "workspace_busy")
+    return t("等待工作目录可用", "Waiting for the workspace to be available");
+  return "";
+}
+function projectWorkExecutionTask(view, execution) {
+  return (
+    (view.tasks || []).find((task) => task.id === execution.task_id) || {
+      ...execution,
+      state: execution.task_state || execution.state,
+    }
+  );
+}
+function projectWorkWaitStatus(view, work, agent) {
+  if (!["running", "queued"].includes(work.status)) return "";
+  const execution = work.executions?.at(-1);
+  return execution
+    ? projectExecutionWaitStatus(
+        projectWorkExecutionTask(view, execution),
+        agent,
+      )
+    : "";
+}
 function projectWorkStatusReason(reason) {
   if (reason === "附件等待设备所有者批准。")
     return t(reason, "Attachments are waiting for device owner approval.");
@@ -300,9 +335,14 @@ function projectWorkCard(view, kind, record, options = {}) {
     ),
   );
   const facts = el("div", "project-work-card-facts");
+  const waitStatus = !draft && projectWorkWaitStatus(view, record, assignee);
   if (options.compact) card.className += " project-work-card-compact";
   [
-    [t("状态", "Status"), projectWorkStatus(record.status, draft), true],
+    [
+      t("状态", "Status"),
+      waitStatus || projectWorkStatus(record.status, draft),
+      true,
+    ],
     ...(!options.compact
       ? [
           [
@@ -319,7 +359,10 @@ function projectWorkCard(view, kind, record, options = {}) {
     const fact = el("span", "", label + " · " + value);
     if (isStatus) {
       fact.className = "project-work-status";
-      fact.setAttribute("data-status", record.status || "");
+      fact.setAttribute(
+        "data-status",
+        waitStatus ? "waiting" : record.status || "",
+      );
     }
     facts.append(fact);
   });
@@ -650,7 +693,9 @@ function openProjectWorkDetail(view, work) {
     const agent = (view.members || []).find(
       (item) => item.id === (work.agent || work.agent_id),
     );
-    const status = projectWorkStatus(work.status);
+    const status =
+      projectWorkWaitStatus(view, work, agent) ||
+      projectWorkStatus(work.status);
     const revision = work.revision;
     body.append(
       el("div", "setting-row", t("状态 · ", "Status · ") + status),
@@ -737,11 +782,13 @@ function openProjectWorkDetail(view, work) {
       t("引用消息", "Reference message"),
     );
     (work.executions || []).forEach((execution) => {
+      const task = projectWorkExecutionTask(view, execution);
       const row = el(
         "div",
         "task",
         t("执行记录 · ", "Run · ") +
-          (projectExecutionStatus(execution.state || execution.status) ||
+          (projectExecutionWaitStatus(task, agent) ||
+            projectExecutionStatus(execution.state || execution.status) ||
             execution.id ||
             ""),
       );
@@ -922,6 +969,11 @@ function openProjectTaskTrace(view, task) {
   modal(task.title || t("任务追溯", "Task history"), (body, actions) => {
     const id = field(body, t("任务编号", "Task ID"), task.id);
     id.readOnly = true;
+    const status =
+      projectExecutionWaitStatus(task, assignee) ||
+      projectExecutionDisplayStatus(task);
+    if (status)
+      body.append(el("div", "setting-row", t("状态 · ", "Status · ") + status));
     if (task.error) body.append(el("p", "error small", task.error));
     const metrics = el("details", "panel side-section");
     metrics.open = true;
@@ -1099,7 +1151,10 @@ function confirmPermissionRequest(project, agent, request, approve) {
               "此次批准仅适用于上面列出的操作。",
               "This approval applies only to the operation shown above.",
             )
-          : t("Codex 将收到拒绝结果。", "Codex will receive the denial."),
+          : t(
+              "执行器将收到拒绝结果。",
+              "The executor will receive the denial.",
+            ),
       );
     } else {
       if (request.reason)

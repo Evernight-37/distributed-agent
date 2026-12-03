@@ -1,8 +1,27 @@
 """Read displayable execution metadata from receiver results."""
 
 import json
+import time
 
+from agent_harness.native_approvals import LIVE_JOB, SAME_JOB
 from agent_harness.usage import execution_telemetry
+
+
+TASK_WAIT_REASON = f"""
+    CASE
+        WHEN task.state NOT IN ('starting','running') OR task.cancel_requested
+            OR project.archived_at IS NOT NULL
+            OR job.state NOT IN ('claimed','running') OR job.cancel_requested THEN NULL
+        WHEN EXISTS (
+            SELECT 1 FROM native_approvals r
+            WHERE r.job_id=job.id AND r.source_task_id=task.id AND r.project_id=task.project_id
+                AND r.state='pending' AND r.expires_at>?
+                AND EXISTS (SELECT 1 {LIVE_JOB} AND {SAME_JOB})
+        ) THEN 'machine_approval'
+        WHEN CASE WHEN json_valid(job.result) THEN json_extract(job.result,'$.local_status') END
+            = 'workspace_busy' THEN 'workspace_busy'
+    END
+"""
 
 
 def run_details(result):
@@ -23,8 +42,21 @@ def run_details(result):
     return details
 
 
-def task_run_details(db, job):
-    if not job:
-        return {}
-    row = db.execute("SELECT result FROM pull_jobs WHERE id=?", (job,)).fetchone()
-    return run_details(row["result"]) if row else {}
+def task_run_fields(db, task):
+    """Project safe presentation fields for a task the caller can already see."""
+    if not task["job"]:
+        return {"run_details": {}}
+    row = db.execute(
+        f"""
+        SELECT job.result, {TASK_WAIT_REASON} AS wait_reason
+        FROM tasks task
+        JOIN pull_jobs job ON job.id=task.job AND job.agent_id=task.agent_id AND job.kind='task'
+        JOIN projects project ON project.id=task.project_id
+        WHERE task.id=?
+        """,
+        (time.time(), task["id"]),
+    ).fetchone()
+    fields = {"run_details": run_details(row["result"]) if row else {}}
+    if row and row["wait_reason"]:
+        fields["wait_reason"] = row["wait_reason"]
+    return fields

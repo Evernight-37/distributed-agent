@@ -513,6 +513,70 @@ async function checkProjectAgentForms() {
   assert.match(JSON.stringify(waiting), /等待答复/);
   assert.match(JSON.stringify(waiting), /请确认发布分支/);
 
+  const activeTask = {
+    id: "active-task",
+    title: "运行发布检查",
+    state: "running",
+    agent_id: agent.id,
+    wait_reason: "machine_approval",
+  };
+  const activeWork = {
+    id: "active-work",
+    title: "发布候选版本",
+    status: "running",
+    agent: agent.id,
+    executions: [{ task_id: activeTask.id, state: "running" }],
+  };
+  const activeView = { ...workView, tasks: [activeTask] };
+  const workCard = () =>
+    context.projectWorkCard(activeView, "work", activeWork);
+  const runEntry = () => context.projectRunEntry(activeView, activeTask);
+  assert.match(JSON.stringify(workCard()), /状态 · 等待执行机器所有者审批/);
+  assert.match(JSON.stringify(runEntry()), /等待执行机器所有者审批/);
+  assert.doesNotMatch(JSON.stringify(runEntry()), /执行中/);
+  context.openProjectTaskTrace(activeView, activeTask);
+  assert.ok(
+    modalBody.children.some(
+      (item) => item.text === "状态 · 等待执行机器所有者审批",
+    ),
+  );
+  context.openProjectWorkDetail(activeView, activeWork);
+  assert.ok(
+    modalBody.children.some(
+      (item) => item.text === "执行记录 · 等待执行机器所有者审批",
+    ),
+  );
+
+  english = true;
+  activeTask.wait_reason = "workspace_busy";
+  assert.match(
+    JSON.stringify(workCard()),
+    /Waiting for the workspace to be available/,
+  );
+  assert.match(
+    JSON.stringify(runEntry()),
+    /Waiting for the workspace to be available/,
+  );
+  agent.online = false;
+  assert.match(
+    JSON.stringify(runEntry()),
+    /Waiting for the device to come online/,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(runEntry()),
+    /Running|Waiting for the workspace/,
+  );
+  activeTask.cancel_requested = true;
+  assert.match(
+    JSON.stringify(runEntry()),
+    /Waiting for the receiver to cancel/,
+  );
+  activeTask.state = "failed";
+  assert.match(JSON.stringify(runEntry()), /Failed/);
+  assert.doesNotMatch(JSON.stringify(runEntry()), /Waiting/);
+  delete agent.online;
+  english = false;
+
   const draftCard = context.projectWorkCard(workView, "draft", {
     id: "draft-card-a",
     title: "发布草稿",

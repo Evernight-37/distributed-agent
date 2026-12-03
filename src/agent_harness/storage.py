@@ -14,7 +14,7 @@ from pathlib import Path
 from agent_harness.common import lock
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 BACKUP_RETENTION = 5
 
 
@@ -456,6 +456,10 @@ def _v15_layout_current(connection):
     return "executor" in _columns(connection, "agents") and bool(_columns(connection, "native_approvals"))
 
 
+def _v16_layout_current(connection):
+    return all("dsh_native_approvals" in _columns(connection, table) for table in ("agents", "pull_jobs"))
+
+
 def _private(path, directory=False):
     try:
         os.chmod(path, 0o700 if directory else 0o600)
@@ -500,6 +504,8 @@ def _integrity(connection):
             raise RuntimeError("协作数据库缺少项目记忆或归档字段")
         if not _v15_layout_current(connection):
             raise RuntimeError("协作数据库缺少逐项审批字段")
+        if not _v16_layout_current(connection):
+            raise RuntimeError("协作数据库缺少 DSH 审批能力字段")
 
 
 def inspect_database(database):
@@ -645,6 +651,7 @@ def migrate_database(database, backup_root=None):
                 and connection.execute("SELECT 1 FROM sqlite_master WHERE name='project_tool_results'").fetchone()
                 and _v14_layout_current(connection)
                 and _v15_layout_current(connection)
+                and _v16_layout_current(connection)
             ):
                 _integrity(connection)
                 _private(database)
@@ -860,6 +867,22 @@ def migrate_database(database, backup_root=None):
                         (15, time.time()),
                     )
                     connection.execute("PRAGMA user_version=15")
+                if current < 16 or not _v16_layout_current(connection):
+                    if "dsh_native_approvals" not in _columns(connection, "agents"):
+                        connection.execute(
+                            "ALTER TABLE agents ADD COLUMN dsh_native_approvals INTEGER NOT NULL DEFAULT 0 "
+                            "CHECK(dsh_native_approvals IN (0,1,2))"
+                        )
+                    if "dsh_native_approvals" not in _columns(connection, "pull_jobs"):
+                        connection.execute(
+                            "ALTER TABLE pull_jobs ADD COLUMN dsh_native_approvals INTEGER NOT NULL DEFAULT 0 "
+                            "CHECK(dsh_native_approvals IN (0,1))"
+                        )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO schema_migrations(version,applied_at) VALUES(?,?)",
+                        (16, time.time()),
+                    )
+                    connection.execute("PRAGMA user_version=16")
                 connection.commit()
                 _integrity(connection)
                 connection.execute("PRAGMA journal_mode=WAL")

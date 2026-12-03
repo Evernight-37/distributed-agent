@@ -632,7 +632,7 @@ class AccountBackend:
                     "JOIN nodes n ON n.name=r.node JOIN project_users m ON m.project_id=r.project_id AND m.user_id=r.owner_id "
                     "WHERE r.owner_id=? AND r.state='pending' AND (? IS NULL OR r.project_id=?) "
                     "AND g.project_id=r.project_id AND g.owner_id=r.owner_id AND g.node=r.node AND n.owner_id=r.owner_id "
-                    "AND (g.executor IS NULL OR g.executor<>'codex')",
+                    "AND (g.executor IS NULL OR g.executor<>'codex') AND g.dsh_native_approvals=0",
                     (user, project, project),
                 )
             ]
@@ -991,9 +991,9 @@ class AccountBackend:
                     raise PermissionError("无权查看此任务")
                 result = dict(row)
                 result["trace"] = self.store.task_trace_for_human(db, row, user)
-                from agent_harness.run_history import task_run_details
+                from agent_harness.run_history import task_run_fields
 
-                result["run_details"] = task_run_details(db, row["job"])
+                result.update(task_run_fields(db, row))
                 recovery = self.store.local_task_recovery(
                     db, row, user, public if delegate_scopes is not None else None
                 )

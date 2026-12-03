@@ -945,19 +945,23 @@ class ProjectWork:
                     continue
             inputs.append(value)
         result["inputs"] = inputs
-        from agent_harness.run_history import run_details
+        from agent_harness.run_history import TASK_WAIT_REASON, run_details
 
         result["executions"] = [
             {**dict(x), "run_details": run_details(x["receiver_result"])}
             for x in db.execute(
-                "SELECT e.*,t.state AS task_state,j.result AS receiver_result "
-                "FROM project_work_executions e JOIN tasks t ON t.id=e.task_id LEFT JOIN pull_jobs j ON j.id=t.job "
-                "WHERE e.work_id=? ORDER BY e.created_at",
-                (work_id,),
+                f"SELECT e.*,task.state AS task_state,job.result AS receiver_result,{TASK_WAIT_REASON} AS wait_reason "
+                "FROM project_work_executions e JOIN tasks task ON task.id=e.task_id "
+                "JOIN projects project ON project.id=task.project_id "
+                "LEFT JOIN pull_jobs job ON job.id=task.job AND job.agent_id=task.agent_id AND job.kind='task' "
+                "WHERE e.work_id=? AND task.project_id=? ORDER BY e.created_at",
+                (time.time(), work_id, row["project_id"]),
             )
         ]
         for execution in result["executions"]:
             execution.pop("receiver_result")
+            if execution["wait_reason"] is None:
+                execution.pop("wait_reason")
         if result["status"] == "running" and result["executions"]:
             execution = result["executions"][-1]
             if execution["task_state"] == "unknown":

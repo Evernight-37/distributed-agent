@@ -83,18 +83,18 @@ https://raw.githubusercontent.com/Evernight-37/distributed-agent/main/assets/web
 
 | 对比项 | Codex CLI | DeepSeek Harness |
 | --- | --- | --- |
-| 每轮命令 | `codex exec --json` | `dsh --profile headless --patch <本轮补丁> --json -` |
-| 权限 | 常驻任务按阶段使用只读或工作区可写沙箱 | 每轮显式设置 `--permission-mode` 和 `--approval-policy never` |
+| 每轮命令 | `codex exec --json` | `dsh --profile sdk --patch <本轮补丁>`，旧版使用 `headless` |
+| 权限 | 常驻任务按阶段使用只读或工作区可写沙箱，支持逐项审批 | SDK 轮次使用工作区沙箱，命令和文件修改可逐项申请 |
 | 会话续接 | `resume <thread-id>` | `--session-id <session-id>` |
-| 群聊托管轮次 | 常驻 app-server，低延迟复用 | 每轮一次性进程，无 app-server |
+| 群聊托管轮次 | 常驻 app-server，低延迟复用 | 每轮启动 SDK 进程，续聊使用原会话 |
 | 结构化回复 | JSON schema | `foolship_reply` 工具和 JSON 回复回退 |
 
 想在这台机器的普通对话里使用协作功能，两个执行器各有一个开关：
 
-- **DeepSeek Harness**：**设置 → 在 DeepSeek Harness 中使用协作**。它只写 `~/.dsh/profiles/desktop/cordis.patch.yml`，被派发任务用的 headless profile 不受影响；写入前备份，解析失败回滚，细节见[架构说明](docs/ARCHITECTURE.md)。
+- **DeepSeek Harness**：**设置 → 在 DeepSeek Harness 中使用协作**。它只写 `~/.dsh/profiles/desktop/cordis.patch.yml`，Foolship 派发的任务使用独立会话目录。写入前备份，解析失败回滚，细节见[架构说明](docs/ARCHITECTURE.md)。
 - **Codex**：**设置 → 在 Codex 中使用协作**。走本机 stdio MCP。代言者使用同一账户发消息，来源标记为 `Codex` 或 `DSH`。派任务时可选 `audience: private`，让结果只回到与该 Agent 的私聊。
 
-在项目的 **成员与项目 Agent → MCP 审批权限** 中，可分别授权代言者处理自己设备的额外执行权限、附件发送和已登记命令。`harness_approvals_list` 用来查询或等待申请，`harness_approval_decide` 用来提交批准或拒绝。默认可查看申请，由本人处理；勾选后，代言者可按你的指示或工作规则处理对应类型。额外执行权限只授权原任务的一次续跑。
+在项目的 **成员与项目 Agent → MCP 审批权限** 中，可分别授权代言者处理自己设备的额外执行权限、附件发送和已登记命令。`harness_approvals_list` 用来查询或等待申请，`harness_approval_decide` 用来提交批准或拒绝。默认可查看申请，由本人处理。勾选后，代言者可按你的指示或工作规则处理对应类型。Codex 和支持 SDK 审批的 DSH 的额外执行权限只对获批操作生效。
 
 两处都需要在**新会话**里才能看到这些工具。
 
@@ -116,7 +116,7 @@ https://raw.githubusercontent.com/Evernight-37/distributed-agent/main/assets/web
 - 身份先用本地解锁密码加密，再优先交给系统安全存储（DPAPI / Keychain / Secret Service），不可用时退回 Scrypt + AES-GCM 文件；密钥不上传。
 - 根设备可以导出离线恢复包；导入时只在内存中解密，并重新生成子设备身份。恢复包不含服务地址、项目数据或消息。
 - Agent 在回复中附项目文件默认逐件批准，可改为“帮我批准”或“完全访问权限”；这只影响附件发送，不改变执行授权。详见[附件说明](docs/AGENT-ATTACHMENTS.md)。
-- Agent 请求额外执行权限时，由执行机器的所有者批准。每次批准只允许该申请对应的一个续跑任务，后续任务按正常权限启动。
+- Agent 请求额外执行权限时，由执行机器的所有者或获授权的 MCP 代言人批准。逐项审批只授权当前操作。尚未支持 SDK 审批的旧 DSH 仍按原有的一次续跑授权处理。
 - 实现任务可开启“安全模式”，要求干净的 linked worktree 且只改 `allowed_files`；这是防误操作措施，不是文件系统沙箱。
 
 ## 数据、备份与更新

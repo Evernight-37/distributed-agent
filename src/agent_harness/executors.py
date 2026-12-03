@@ -558,7 +558,7 @@ def effective_request(root, project, kind=None):
     return model, None if effort == "default" else effort
 
 
-def _dsh_patch(root, model, effort=None, scratch=None, full_access=False, *, auth=None):
+def _dsh_patch(root, model, effort=None, scratch=None, full_access=False, *, auth=None, approval_policy="never"):
     """The loader patch that pins DSH to this turn's model and permissions.
 
     Every entry replaces its config wholesale, so the permission presets are
@@ -579,13 +579,12 @@ def _dsh_patch(root, model, effort=None, scratch=None, full_access=False, *, aut
     patch.extend(
         [
             {"id": "agent-default-model", "config": selection},
-            # Unattended turns have no answerer; fail closed instead of hanging.
-            {"id": "approval", "config": {"policy": "never"}},
+            {"id": "approval", "config": {"policy": approval_policy}},
             {
                 "id": "permission",
                 "config": {
                     "presets": {
-                        name: {"sandbox": name, "approval": "never"}
+                        name: {"sandbox": name, "approval": approval_policy if name == "workspace-write" else "never"}
                         for name in ("read-only", "workspace-write", "danger-full-access")
                     }
                 },
@@ -701,6 +700,21 @@ def dsh_command(root, exe, project, thread_id, scratch, *, auth=None):
         args += ["--session-id", _dsh_session_id(thread_id)]
     # ``-`` is the task, read from stdin like the prompt file the worker opens.
     return args + ["-"]
+
+
+def dsh_sdk_command(root, exe, project, scratch, *, auth, approvals):
+    model, effort = effective_request(root, project, DSH)
+    patch = _dsh_patch(root, model, effort, scratch, auth=auth, approval_policy="ask" if approvals else "never")
+    patch.extend(
+        [
+            # A Foolship worker drives one assigned turn in this process.
+            {"id": "schedule", "disabled": True},
+            {"id": "tool-plugin-manager", "disabled": True},
+        ]
+    )
+    patch_path = Path(scratch) / "dsh-patch.json"
+    write_json(patch_path, patch)
+    return [exe, "--profile", "sdk", "--patch", str(patch_path)]
 
 
 def command(

@@ -1,4 +1,4 @@
-"""Bridge scoped App Server approvals to the receiver's leased task mailbox."""
+"""Bridge native operation approvals to the receiver's leased task mailbox."""
 
 import hashlib
 import json
@@ -26,18 +26,11 @@ def operation_digest(operation):
     return hashlib.sha256(encoded).hexdigest()
 
 
-class CodexApprovals:
-    def __init__(self, directory, server, thread_id, turn_id, enabled):
+class ApprovalMailbox:
+    def __init__(self, directory, respond):
         self.directory = directory
-        self.server = server
-        self.thread_id = thread_id
-        self.turn_id = turn_id
-        self.enabled = enabled
-        self.items = {}
+        self.respond = respond
         self.pending = {}
-
-    def respond(self, request_id, decision):
-        self.server.send({"id": request_id, "result": {"decision": decision}})
 
     def cancel(self, request_id):
         token, _, _ = self.pending.pop(request_id)
@@ -54,10 +47,39 @@ class CodexApprovals:
             decision = result.get("decision") if isinstance(result, dict) and result.get("digest") == digest else None
             if time.monotonic() >= expires:
                 self.cancel(request_id)
-                self.respond(request_id, "cancel")
+                self.respond(request_id, "cancelled")
             elif decision in ("approved", "denied", "cancelled"):
                 self.pending.pop(request_id)
-                self.respond(request_id, {"approved": "accept", "denied": "decline", "cancelled": "cancel"}[decision])
+                self.respond(request_id, decision)
+
+    def submit(self, request_id, operation):
+        if request_id in self.pending:
+            return
+        if len(self.pending) >= 16:
+            self.respond(request_id, "cancelled")
+            return
+        try:
+            digest = operation_digest(operation)
+            token = uuid4().hex
+            write_json(self.directory / f"native-approval-{token}.json", {"action": operation})
+        except (OSError, TypeError, ValueError, UnicodeError):
+            self.respond(request_id, "denied")
+            return
+        self.pending[request_id] = (token, digest, time.monotonic() + WAIT_SECONDS)
+
+
+class CodexApprovals(ApprovalMailbox):
+    def __init__(self, directory, server, thread_id, turn_id, enabled):
+        super().__init__(directory, self.send_decision)
+        self.server = server
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.enabled = enabled
+        self.items = {}
+
+    def send_decision(self, request_id, state):
+        decision = {"approved": "accept", "denied": "decline", "cancelled": "cancel"}[state]
+        self.server.send({"id": request_id, "result": {"decision": decision}})
 
     def handle(self, event):
         method, params = event.get("method"), event.get("params") or {}
@@ -75,25 +97,17 @@ class CodexApprovals:
         return False
 
     def request(self, request_id, method, params):
-        if (
-            not self.enabled
-            or params.get("threadId") != self.thread_id
-            or params.get("turnId") != self.turn_id
-            or len(self.pending) >= 16
-        ):
-            self.respond(request_id, "cancel")
+        if not self.enabled or params.get("threadId") != self.thread_id or params.get("turnId") != self.turn_id:
+            self.respond(request_id, "cancelled")
             return
         if request_id in self.pending:
             return
         try:
             operation = self.operation(method, params)
-            digest = operation_digest(operation)
-            token = uuid4().hex
-            write_json(self.directory / f"native-approval-{token}.json", {"action": operation})
-        except (OSError, TypeError, ValueError, UnicodeError):
-            self.respond(request_id, "decline")
-            return
-        self.pending[request_id] = (token, digest, time.monotonic() + WAIT_SECONDS)
+        except (TypeError, ValueError):
+            self.respond(request_id, "denied")
+        else:
+            self.submit(request_id, operation)
 
     def operation(self, method, params):
         item_id = params.get("itemId")
