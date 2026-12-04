@@ -161,8 +161,14 @@ const desktopMessages = new Map([
     "安装包大小与发布信息不符，已删除下载内容",
     "The package size did not match the release. The download was removed.",
   ],
-  ["没有可以回退的上一个版本", "There is no previous version to restore."],
-  ["当前已经运行在这个版本上", "You are already running this version."],
+  [
+    "只能下载比当前版本更新的安装包",
+    "The download must be newer than the version you are running.",
+  ],
+  [
+    "只能安装比当前版本更新的安装包",
+    "The update must be newer than the version you are running.",
+  ],
   [
     "托管端尚不支持附件。请将协作服务升级到当前版本并重启后再试。",
     "The host does not support attachments yet. Update and restart the collaboration service, then try again.",

@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -48,7 +49,14 @@ send(method='observed', params=receive())
                 connector = object.__new__(Connector)
                 connector.root = root
                 connector.config = {}
-                connector.transport = Mock(side_effect=[{"decision": "pending"}, {"decision": "approved"}])
+                connector.transport = Mock(
+                    side_effect=[
+                        {"decision": "pending", "remaining_ms": 300_000},
+                        {"decision": "approved", "remaining_ms": 299_000},
+                        TimeoutError("receipt was delayed"),
+                        {"decision": "delivered"},
+                    ]
+                )
                 receipt = {
                     "job": {"id": "job", "kind": "task", "lease_id": "lease"},
                     "local_id": local_id,
@@ -65,6 +73,13 @@ send(method='observed', params=receive())
                 approvals.poll()
                 self.assertEqual(server.event(2)["params"], {"id": 77, "result": {"decision": "accept"}})
                 self.assertFalse(approvals.pending)
+                connector._service_native_approvals(receipt, True)
+                self.assertTrue(receipt.pop("native_approval_updates_pending"))
+                connector._service_native_approvals(receipt, True)
+                self.assertTrue(connector.transport.call_args.args[2]["delivered"])
+                self.assertNotIn("cancel", connector.transport.call_args.args[2])
+                connector._service_native_approvals(receipt, True)
+                self.assertEqual(connector.transport.call_count, 4)
             finally:
                 server.close()
                 server.process.stdout.close()
@@ -89,3 +104,13 @@ send(method='observed', params=receive())
             write_json(path / RESULT_FILE.format(token), {"decision": "approved", "digest": digest})
             approvals.poll()
             self.assertEqual(server.send.call_count, 2)
+
+            approvals.request(4, COMMAND, params)
+            token, digest, _ = approvals.pending[4]
+            write_json(
+                path / RESULT_FILE.format(token),
+                {"decision": "approved", "digest": digest, "valid_until": time.monotonic() - 1},
+            )
+            approvals.poll()
+            self.assertTrue((path / CANCEL_FILE.format(token)).is_file())
+            self.assertEqual(server.send.call_args.args[0], {"id": 4, "result": {"decision": "cancel"}})

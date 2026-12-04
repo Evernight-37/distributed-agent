@@ -71,6 +71,28 @@ class AppServerRequestError(RuntimeError):
     """A user-facing error safe to send from a registered request handler."""
 
 
+def _windows_job(process):
+    """Keep ownership of SDK descendants even if a launcher exits first."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel.TerminateJobObject.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.CreateJobObjectW(None, None)
+    if handle:
+        if kernel.AssignProcessToJobObject(handle, int(process._handle)):
+            return kernel, handle
+        kernel.CloseHandle(handle)
+    return None
+
+
 class AppServer:
     """One private stdio app-server process owned by a local worker manager."""
 
@@ -85,9 +107,21 @@ class AppServer:
         request_handlers=None,
         deferred_requests=(),
         initialize_params=None,
+        check_active=None,
     ):
         self.sdk = initialize_params is not None
         self.name = "DSH SDK" if self.sdk else "Codex app-server"
+        self.check_active = check_active
+        self.inbox = queue.Queue()
+        self.pending = []
+        self.next_id = 1
+        self.request_handlers = request_handlers or {}
+        self.deferred_requests = frozenset(deferred_requests)
+        self.reader = None
+        self.writer = None
+        self.job = None
+        if check_active is not None:
+            check_active()
         self.process = subprocess.Popen(
             command,
             cwd=cwd,
@@ -98,14 +132,11 @@ class AppServer:
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             start_new_session=self.sdk and os.name != "nt",
         )
-        self.inbox = queue.Queue()
-        self.pending = []
-        self.next_id = 1
-        self.request_handlers = request_handlers or {}
-        self.deferred_requests = frozenset(deferred_requests)
-        self.reader = threading.Thread(target=self._read, daemon=True)
-        self.reader.start()
         try:
+            if self.sdk and os.name == "nt":
+                self.job = _windows_job(self.process)
+            self.reader = threading.Thread(target=self._read, daemon=True)
+            self.reader.start()
             self.initialization = self.call(
                 "initialize",
                 initialize_params
@@ -127,27 +158,64 @@ class AppServer:
             if not self.sdk:
                 self.send({"method": "initialized", "params": {}})
         except BaseException:
-            self.close(timeout=1)
             if self.sdk:
-                self.process.stdout.close()
+                self.close(timeout=0.5, abort=True)
+            else:
+                self.close(timeout=1)
             raise
 
     def _read(self):
-        for line in self.process.stdout:
-            try:
-                frame = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(frame, dict):
-                self.inbox.put(frame)
-        self.inbox.put(None)
+        try:
+            for line in self.process.stdout:
+                try:
+                    frame = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(frame, dict):
+                    self.inbox.put(frame)
+        finally:
+            if self.sdk:
+                self.process.stdout.close()
+            self.inbox.put(None)
 
     def send(self, message):
+        if self.check_active is not None:
+            self.check_active()
         if self.process.poll() is not None:
             raise RuntimeError(self.name + " exited")
         if self.sdk:
             message = {"jsonrpc": "2.0", **message}
-        self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+        data = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+        if self.check_active is None:
+            self._write(data)
+            return
+
+        # A stalled SDK can block a large prompt write before we can read a reply.
+        result = queue.Queue(1)
+
+        def write():
+            try:
+                self.check_active()
+                self._write(data)
+            except Exception as exc:
+                result.put(exc)
+            else:
+                result.put(None)
+
+        self.writer = threading.Thread(target=write, daemon=True)
+        self.writer.start()
+        while True:
+            try:
+                error = result.get(timeout=self.check_active())
+            except queue.Empty:
+                continue
+            self.check_active()
+            if error is not None:
+                raise error
+            return
+
+    def _write(self, data):
+        self.process.stdin.write(data)
         self.process.stdin.flush()
 
     def event(self, timeout):
@@ -160,6 +228,8 @@ class AppServer:
             except queue.Empty:
                 raise TimeoutError(self.name + " did not respond") from None
             if item is None:
+                if self.check_active is not None:
+                    self.check_active()
                 raise RuntimeError(self.name + " disconnected")
             if "id" not in item or "method" not in item or item["method"] in self.deferred_requests:
                 return item
@@ -184,17 +254,22 @@ class AppServer:
 
     def call(self, method, params, timeout=30):
         request_id = self.request(method, params)
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + timeout if timeout is not None else None
         deferred = []
         try:
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(self.name + " request timed out: " + method)
+                interval = self.check_active() if self.check_active is not None else 1
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(self.name + " request timed out: " + method)
+                    interval = min(interval, remaining)
                 try:
-                    item = self.event(min(remaining, 1))
+                    item = self.event(interval)
                 except TimeoutError:
                     continue
+                if self.check_active is not None:
+                    self.check_active()
                 if item.get("id") == request_id and ("result" in item or "error" in item):
                     if "error" in item:
                         raise RuntimeError(
@@ -205,7 +280,10 @@ class AppServer:
         finally:
             self.pending = deferred + self.pending
 
-    def close(self, *, timeout=5):
+    def close(self, *, timeout=5, abort=False):
+        if self.sdk:
+            self._close_sdk(timeout, abort)
+            return
         if self.process.poll() is None:
             try:
                 self.process.stdin.close()
@@ -214,22 +292,64 @@ class AppServer:
             try:
                 self.process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                if self.sdk and os.name == "nt":
-                    subprocess.run(
-                        ["taskkill.exe", "/PID", str(self.process.pid), "/T", "/F"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                    )
-                elif self.sdk:
-                    try:
-                        os.killpg(self.process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    self.process.terminate()
+                self.process.terminate()
                 try:
                     self.process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
                     self.process.kill()
                     self.process.wait(timeout=timeout)
+
+    def _close_sdk(self, timeout, abort):
+        process = self.process
+        if not abort and process.poll() is None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                pass
+        self._kill_sdk_tree()
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=timeout)
+        if self.writer is not None and self.writer.ident is not None:
+            self.writer.join(timeout=timeout)
+        if self.writer is None or not self.writer.is_alive():
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+        if self.reader is not None and self.reader.ident is not None:
+            self.reader.join(timeout=timeout)
+        else:
+            process.stdout.close()
+
+    def _kill_sdk_tree(self):
+        process = self.process
+        if self.job is not None:
+            kernel, handle = self.job
+            self.job = None
+            try:
+                if kernel.TerminateJobObject(handle, 1):
+                    return
+            finally:
+                kernel.CloseHandle(handle)
+        if os.name == "nt":
+            if process.poll() is None:
+                try:
+                    subprocess.run(
+                        ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

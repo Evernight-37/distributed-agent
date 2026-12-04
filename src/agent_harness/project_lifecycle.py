@@ -2,6 +2,8 @@
 
 import time
 
+from agent_harness.native_approvals import OPEN_APPROVAL
+
 
 # Delete dependent rows before their parent rows. Work revisions, deliveries,
 # tool receipts, and task traces are removed by their foreign keys.
@@ -48,7 +50,7 @@ class ProjectLifecycle:
                     if archive:
                         db.execute(
                             "UPDATE native_approvals SET state='cancelled',decided_at=? "
-                            "WHERE project_id=? AND state='pending'",
+                            f"WHERE project_id=? AND {OPEN_APPROVAL}",
                             (row["archived_at"], project),
                         )
                     self.store.emit_project_event(db, project, "project")

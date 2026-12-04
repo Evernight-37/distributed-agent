@@ -7,7 +7,7 @@ import time
 
 APPROVAL_PREFIX = "native-permission-"
 APPROVAL_TTL = 300
-DSH_APPROVAL_FEATURE = "dsh_native_approvals_v1"
+DSH_APPROVAL_FEATURE = "dsh_native_approvals_v2"
 
 # This check is shared by the device endpoint, the human decision, and the
 # read-side views. A private turn may disclose its operation only to its owner.
@@ -38,10 +38,19 @@ LIVE_JOB = """
       )
 """
 SAME_JOB = "j.id=r.job_id AND t.id=r.source_task_id AND a.id=r.agent_id AND a.owner_id=r.owner_id"
+OPEN_APPROVAL = "(state='pending' OR (state='approved' AND delivery IN ('waiting','issued')))"
 APPROVAL_VIEW = f"""
-    SELECT r.*, CASE WHEN r.state='pending' AND (
-        r.expires_at<=? OR NOT EXISTS (SELECT 1 {LIVE_JOB} AND {SAME_JOB})
-    ) THEN 'cancelled' ELSE r.state END AS live_state, agent.name AS agent_name, project.name AS project_name
+    SELECT r.*, CASE
+        WHEN r.delivery='delivered' THEN 'delivered'
+        WHEN r.state='approved' AND r.delivery IS NULL THEN 'unconfirmed'
+        WHEN r.state='cancelled' AND r.decided_at>=r.expires_at THEN 'expired'
+        WHEN {OPEN_APPROVAL} THEN CASE
+            WHEN r.expires_at<=? THEN 'expired'
+            WHEN NOT EXISTS (SELECT 1 {LIVE_JOB} AND {SAME_JOB}) THEN 'cancelled'
+            ELSE r.state
+        END
+        ELSE r.state
+    END AS live_state, agent.name AS agent_name, project.name AS project_name
     FROM native_approvals r
     LEFT JOIN agents agent ON agent.id=r.agent_id
     LEFT JOIN projects project ON project.id=r.project_id
@@ -80,6 +89,10 @@ def operation_json(value):
 
 def _set_state(store, db, row, state, when):
     db.execute("UPDATE native_approvals SET state=?,decided_at=? WHERE id=?", (state, when, row["id"]))
+    _approval_event(store, db, row)
+
+
+def _approval_event(store, db, row):
     store.emit_account_event(db, [row["owner_id"]], "permission", row["project_id"])
     _emit_task_event(store, db, row["source_task_id"])
 
@@ -93,7 +106,15 @@ def _emit_task_event(store, db, task_id):
 def device_request(store, db, job, device, data):
     approval_id = data.get("approval_id")
     cancel = data.get("cancel", False)
-    if not isinstance(approval_id, str) or not re.fullmatch(r"[0-9a-f]{32}", approval_id) or type(cancel) is not bool:
+    delivered = data.get("delivered", False)
+    if (
+        not isinstance(approval_id, str)
+        or not re.fullmatch(r"[0-9a-f]{32}", approval_id)
+        or type(cancel) is not bool
+        or type(delivered) is not bool
+        or cancel
+        and delivered
+    ):
         raise ValueError("无效的操作审批标识")
     approval_id = APPROVAL_PREFIX + approval_id
     operation = operation_json(data.get("operation"))
@@ -109,15 +130,38 @@ def device_request(store, db, job, device, data):
     if row:
         if (row["job_id"], row["node"], row["owner_id"]) != same_node or row["operation"] != operation:
             raise PermissionError("申请标识已经绑定其他操作")
-        if row["state"] == "pending" and (cancel or not live or now >= row["expires_at"]):
-            _set_state(store, db, row, "cancelled", now)
+        if delivered:
+            if row["delivery"] == "issued":
+                # The receipt records a handoff that already happened, even
+                # when the task finished before this request made it back.
+                db.execute("UPDATE native_approvals SET delivery='delivered' WHERE id=?", (approval_id,))
+                _approval_event(store, db, row)
+                return {"decision": "delivered"}
+            if row["delivery"] == "delivered":
+                return {"decision": "delivered"}
+            raise ValueError("此操作尚未获得可送达的批准")
+        state = row["state"]
+        if row["delivery"] == "delivered":
+            return {"decision": "delivered"}
+        if state == "approved" and row["delivery"] is None:
             return {"decision": "cancelled"}
-        return {"decision": row["state"] if live and not cancel and now < row["expires_at"] else "cancelled"}
+        if state in ("cancelled", "denied"):
+            expired = state == "cancelled" and (row["decided_at"] or 0) >= row["expires_at"]
+            return {"decision": "expired" if expired else state}
+        expired = now >= row["expires_at"]
+        if cancel or not live or expired:
+            _set_state(store, db, row, "cancelled", now)
+            return {"decision": "expired" if expired else "cancelled"}
+        if state == "approved" and row["delivery"] == "waiting":
+            db.execute("UPDATE native_approvals SET delivery='issued' WHERE id=?", (approval_id,))
+        return {"decision": state, "remaining_ms": int((row["expires_at"] - now) * 1000)}
+    if delivered:
+        raise ValueError("找不到可确认送达的操作申请")
     if not live or cancel:
         return {"decision": "cancelled"}
     db.execute(
-        "INSERT INTO native_approvals(id,job_id,source_task_id,project_id,agent_id,owner_id,node,operation,state,created_at,expires_at) "
-        "VALUES(?,?,?,?,?,?,?,?,'pending',?,?)",
+        "INSERT INTO native_approvals(id,job_id,source_task_id,project_id,agent_id,owner_id,node,operation,state,created_at,expires_at,delivery) "
+        "VALUES(?,?,?,?,?,?,?,?,'pending',?,?,'waiting')",
         (
             approval_id,
             job["id"],
@@ -144,7 +188,7 @@ def device_request(store, db, job, device, data):
     )
     store.emit_account_event(db, [device["owner_id"]], "permission", live["project_id"])
     _emit_task_event(store, db, live["source_task_id"])
-    return {"decision": "pending"}
+    return {"decision": "pending", "remaining_ms": APPROVAL_TTL * 1000}
 
 
 def owner_decide(store, db, user, project, request_id, approve):
@@ -159,9 +203,10 @@ def owner_decide(store, db, user, project, request_id, approve):
         state = "approved" if approve else "denied"
         _set_state(store, db, row, state, now)
         store.log(db, user, "permission_decide", {"request": request_id, "state": state})
-    elif state == "cancelled" and row["state"] == "pending":
-        _set_state(store, db, row, state, now)
-    elif state != "cancelled" and approve != (state == "approved"):
+    elif state in ("cancelled", "expired"):
+        if row["state"] != "cancelled":
+            _set_state(store, db, row, "cancelled", now)
+    elif approve != (state in ("approved", "delivered", "unconfirmed")):
         raise ValueError("此提权申请已经处理")
     return {"id": request_id, "agent_id": row["agent_id"], "state": state, "task_id": None}
 

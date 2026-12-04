@@ -201,6 +201,28 @@ function projectWorkStatus(status, draft = false) {
     t("未知", "Unknown")
   );
 }
+function projectLiveElement(node, update) {
+  node.setAttribute("data-project-live", "");
+  node.updateProjectStatus = update;
+  return node;
+}
+function currentProjectView(view) {
+  return S.view?.project?.id === view.project.id ? S.view : view;
+}
+function refreshProjectLiveStatus(view) {
+  const content = $("content");
+  if (
+    content.dataset.projectId !== view.project.id ||
+    !view.capabilities?.includes("conversation_privacy_v2")
+  )
+    return;
+  for (const root of [content, $("modalBody")])
+    for (const node of root.querySelectorAll("[data-project-live]"))
+      node.updateProjectStatus(view);
+}
+function updateProjectStatusText(node, value) {
+  if (node.textContent !== value) node.textContent = value;
+}
 function projectExecutionStatus(status) {
   return (
     {
@@ -242,6 +264,8 @@ function projectExecutionWaitStatus(entry, agent) {
       "等待执行机器所有者审批",
       "Waiting for the device owner to approve",
     );
+  if (entry.wait_reason === "approval_delivery")
+    return t("等待接收端确认审批", "Waiting for receiver confirmation");
   if (entry.wait_reason === "workspace_busy")
     return t("等待工作目录可用", "Waiting for the workspace to be available");
   return "";
@@ -263,6 +287,41 @@ function projectWorkWaitStatus(view, work, agent) {
         agent,
       )
     : "";
+}
+function projectWorkStatusElement(view, record, draft, tag, style) {
+  const node = el(tag, style);
+  const update = (currentView, current) => {
+    const agent = (currentView.members || []).find(
+      (item) => item.id === (current.agent || current.agent_id),
+    );
+    const wait = !draft && projectWorkWaitStatus(currentView, current, agent);
+    updateProjectStatusText(
+      node,
+      t("状态 · ", "Status · ") +
+        (wait || projectWorkStatus(current.status, draft)),
+    );
+    node.setAttribute("data-status", wait ? "waiting" : current.status || "");
+  };
+  update(view, record);
+  return projectLiveElement(node, (latest) => {
+    const current = (latest.work?.[draft ? "drafts" : "items"] || []).find(
+      (item) => item.id === record.id,
+    );
+    if (current) update(latest, current);
+  });
+}
+function projectWorkRunStatus(view, work, execution) {
+  const task = projectWorkExecutionTask(view, execution),
+    agent = (view.members || []).find(
+      (item) => item.id === (work.agent || work.agent_id),
+    );
+  return (
+    t("执行记录 · ", "Run · ") +
+    (projectExecutionWaitStatus(task, agent) ||
+      projectExecutionStatus(task.state || task.status) ||
+      execution.id ||
+      "")
+  );
 }
 function projectWorkStatusReason(reason) {
   if (reason === "附件等待设备所有者批准。")
@@ -335,14 +394,17 @@ function projectWorkCard(view, kind, record, options = {}) {
     ),
   );
   const facts = el("div", "project-work-card-facts");
-  const waitStatus = !draft && projectWorkWaitStatus(view, record, assignee);
   if (options.compact) card.className += " project-work-card-compact";
+  facts.append(
+    projectWorkStatusElement(
+      view,
+      record,
+      draft,
+      "span",
+      "project-work-status",
+    ),
+  );
   [
-    [
-      t("状态", "Status"),
-      waitStatus || projectWorkStatus(record.status, draft),
-      true,
-    ],
     ...(!options.compact
       ? [
           [
@@ -355,16 +417,8 @@ function projectWorkCard(view, kind, record, options = {}) {
       t("负责人", "Assignee"),
       assignee?.name || assigneeId || t("未指派", "Unassigned"),
     ],
-  ].forEach(([label, value, isStatus]) => {
-    const fact = el("span", "", label + " · " + value);
-    if (isStatus) {
-      fact.className = "project-work-status";
-      fact.setAttribute(
-        "data-status",
-        waitStatus ? "waiting" : record.status || "",
-      );
-    }
-    facts.append(fact);
+  ].forEach(([label, value]) => {
+    facts.append(el("span", "", label + " · " + value));
   });
   card.append(facts);
   if (!options.compact)
@@ -417,6 +471,16 @@ function projectWorkCard(view, kind, record, options = {}) {
   return card;
 }
 function openProjectWorkForm(view, options = {}) {
+  if (options.draft) {
+    const latest = currentProjectView(view);
+    const draft = latest.work?.drafts?.find(
+      (item) => item.id === options.draft.id,
+    );
+    if (draft) {
+      view = latest;
+      options = { ...options, draft };
+    }
+  }
   const source = options.draft || options.task || {},
     project = view.project.id;
   modal(
@@ -688,17 +752,20 @@ function openProjectWorkScope(project, work) {
 }
 
 function openProjectWorkDetail(view, work) {
+  const latest = currentProjectView(view);
+  const current = latest.work?.items?.find((item) => item.id === work.id);
+  if (current) {
+    view = latest;
+    work = current;
+  }
   const project = view.project.id;
   modal(work.title || t("项目工作", "Task"), (body, actions) => {
     const agent = (view.members || []).find(
       (item) => item.id === (work.agent || work.agent_id),
     );
-    const status =
-      projectWorkWaitStatus(view, work, agent) ||
-      projectWorkStatus(work.status);
     const revision = work.revision;
     body.append(
-      el("div", "setting-row", t("状态 · ", "Status · ") + status),
+      projectWorkStatusElement(view, work, false, "div", "setting-row"),
       el("div", "setting-row", t("版本 · ", "Version · ") + (revision ?? "—")),
       el(
         "div",
@@ -782,15 +849,22 @@ function openProjectWorkDetail(view, work) {
       t("引用消息", "Reference message"),
     );
     (work.executions || []).forEach((execution) => {
-      const task = projectWorkExecutionTask(view, execution);
-      const row = el(
-        "div",
-        "task",
-        t("执行记录 · ", "Run · ") +
-          (projectExecutionWaitStatus(task, agent) ||
-            projectExecutionStatus(execution.state || execution.status) ||
-            execution.id ||
-            ""),
+      const row = el("div", "task");
+      const status = el("div", "", projectWorkRunStatus(view, work, execution));
+      row.append(
+        projectLiveElement(status, (latest) => {
+          const current = (latest.work?.items || []).find(
+            (item) => item.id === work.id,
+          );
+          const currentRun = current?.executions?.find(
+            (item) => item.task_id === execution.task_id,
+          );
+          if (currentRun)
+            updateProjectStatusText(
+              status,
+              projectWorkRunStatus(latest, current, currentRun),
+            );
+        }),
       );
       if (execution.error)
         row.append(el("div", "error small", execution.error));
@@ -798,13 +872,19 @@ function openProjectWorkDetail(view, work) {
         button(
           t("运行详情", "Run details"),
           () => {
-            const cached = (view.tasks || []).find(
+            const latest = currentProjectView(view);
+            const cached = latest.tasks?.find(
               (item) => item.id === execution.task_id,
             );
-            if (cached) openProjectTaskTrace(view, cached);
+            if (cached) openProjectTaskTrace(latest, cached);
             else
               modal(t("运行详情", "Run details"), (runBody, footer) => {
-                appendRunDetails(runBody, execution.run_details);
+                const current = latest.work?.items
+                  ?.find((item) => item.id === work.id)
+                  ?.executions?.find(
+                    (item) => item.task_id === execution.task_id,
+                  );
+                appendRunDetails(runBody, (current || execution).run_details);
                 footer.append(button(t("关闭", "Close"), closeModal));
               });
           },
@@ -950,6 +1030,12 @@ function appendProjectMessageReferences(container, view, ids, label) {
 }
 
 function openProjectTaskTrace(view, task) {
+  const latest = currentProjectView(view);
+  const current = latest.tasks?.find((entry) => entry.id === task.id);
+  if (current) {
+    view = latest;
+    task = current;
+  }
   const trace = task.trace || {},
     rooms = view.conversations || [],
     source = (view.messages || []).find(
@@ -969,11 +1055,27 @@ function openProjectTaskTrace(view, task) {
   modal(task.title || t("任务追溯", "Task history"), (body, actions) => {
     const id = field(body, t("任务编号", "Task ID"), task.id);
     id.readOnly = true;
-    const status =
-      projectExecutionWaitStatus(task, assignee) ||
-      projectExecutionDisplayStatus(task);
-    if (status)
-      body.append(el("div", "setting-row", t("状态 · ", "Status · ") + status));
+    const status = el("div", "setting-row");
+    const update = (current, agent) => {
+      const label =
+        projectExecutionWaitStatus(current, agent) ||
+        projectExecutionDisplayStatus(current);
+      status.hidden = !label;
+      updateProjectStatusText(status, t("状态 · ", "Status · ") + label);
+    };
+    update(task, assignee);
+    body.append(
+      projectLiveElement(status, (latest) => {
+        const current = (latest.tasks || []).find(
+          (item) => item.id === task.id,
+        );
+        if (current)
+          update(
+            current,
+            latest.members.find((member) => member.id === current.agent_id),
+          );
+      }),
+    );
     if (task.error) body.append(el("p", "error small", task.error));
     const metrics = el("details", "panel side-section");
     metrics.open = true;
@@ -1131,6 +1233,80 @@ function projectPermissionDetails(operation) {
   return details;
 }
 
+function projectPermissionState(request) {
+  return (
+    {
+      pending: t("等待机器主人批准", "Waiting for device owner approval"),
+      approved: request.operation
+        ? t(
+            "已批准 · 等待接收端确认",
+            "Approved · Waiting for receiver confirmation",
+          )
+        : t("已批准一次续跑", "Approved for one resumed run"),
+      delivered: t("批准已送达执行器", "Approval delivered to the executor"),
+      unconfirmed: t(
+        "已批准 · 送达情况未确认",
+        "Approved · Delivery unconfirmed",
+      ),
+      consumed: t("单次授权已使用", "One-time approval used"),
+      denied: t("申请已拒绝", "Request denied"),
+      expired: t("申请已过期", "Request expired"),
+      cancelled: t("申请已取消", "Request cancelled"),
+    }[request.state] || ""
+  );
+}
+
+function projectPermissionCard(project, message, agent, readOnly) {
+  const permission = el("div", "project-message-permission"),
+    status = el("strong"),
+    decisions = el("div", "project-inspector-actions");
+  let request = message.permission_request,
+    canDecide = false;
+  permission.append(status);
+  if (request.operation)
+    permission.append(projectPermissionDetails(request.operation));
+  const sync = (editable) => {
+    updateProjectStatusText(status, projectPermissionState(request));
+    const pending = editable && request.state === "pending";
+    if (pending === canDecide) return;
+    canDecide = pending;
+    if (pending) {
+      decisions.append(
+        button(
+          t("批准本次", "Approve once"),
+          () => confirmPermissionRequest(project, agent, request, true),
+          "small",
+        ),
+        button(
+          t("拒绝", "Deny"),
+          () => confirmPermissionRequest(project, agent, request, false),
+          "small",
+        ),
+      );
+      permission.append(decisions);
+    } else {
+      permission.removeChild(decisions);
+      decisions.replaceChildren();
+    }
+  };
+  sync(!readOnly);
+  return projectLiveElement(permission, (view) => {
+    const current = (view.messages || []).find(
+      (item) => item.id === message.id,
+    )?.permission_request;
+    if (current?.id === request.id) request = current;
+    sync(
+      !readOnly &&
+        !view.project.archived_at &&
+        current?.id === request.id &&
+        view.members.some(
+          (item) =>
+            item.id === request.agent_id && item.owner_id === S.dash.user.id,
+        ),
+    );
+  });
+}
+
 function confirmPermissionRequest(project, agent, request, approve) {
   const operation = request.operation;
   if (operation && request.state !== "pending") return;
@@ -1179,12 +1355,17 @@ function confirmPermissionRequest(project, agent, request, approve) {
           ? t("确认批准", "Confirm approval")
           : t("确认拒绝", "Confirm denial"),
         async () => {
-          await api("permission-decide", {
+          const result = await api("permission-decide", {
             project,
             request_id: request.id,
             approve,
           });
           closeModal();
+          if (["cancelled", "expired"].includes(result?.state))
+            notify(
+              projectPermissionState({ ...request, state: result.state }),
+              true,
+            );
           if (S.project === project) await refresh(true);
         },
         approve ? "primary" : "danger",
@@ -1511,11 +1692,10 @@ function renderProject() {
   );
   chat.append(chatHead);
   const msgs = el("div", "messages");
-  const visible = (v.messages || []).filter(
-    (m) =>
-      m.conversation_id === selectedId ||
-      (!m.conversation_id && isGroup && !m.recipient_id),
-  );
+  const inChat = (m) =>
+    m.conversation_id === selectedId ||
+    (!m.conversation_id && isGroup && !m.recipient_id);
+  const visible = (v.messages || []).filter(inChat);
   const streamIds = new Set(visible.map((m) => S.project + ":" + m.id));
   for (const key of S.streamTexts.keys())
     if (!streamIds.has(key)) S.streamTexts.delete(key);
@@ -1554,7 +1734,7 @@ function renderProject() {
       workByMessage.set(input.message_id, records);
     }),
   );
-  visible.forEach((m) => {
+  const insertMessage = (m, current, before = null) => {
     const baseSender =
         m.sender_type === "system"
           ? t("系统", "System")
@@ -1589,7 +1769,8 @@ function renderProject() {
     if (!cardRecord) {
       const request = m.permission_request;
       const requestAgent =
-        request && v.members.find((agent) => agent.id === request.agent_id);
+        request &&
+        current.members.find((agent) => agent.id === request.agent_id);
       if (
         m.sender_type === "system" &&
         request?.operation &&
@@ -1630,12 +1811,15 @@ function renderProject() {
       );
     }
     const actions = el("div", "project-message-actions"),
-      linkedTask = tasksById.get(m.task_id);
+      linkedTask =
+        current === v
+          ? tasksById.get(m.task_id)
+          : current.tasks?.find((item) => item.id === m.task_id);
     if (linkedTask)
       actions.append(
         button(
           t("查看关联任务", "View related task"),
-          () => openProjectTaskTrace(v, linkedTask),
+          () => openProjectTaskTrace(current, linkedTask),
           "link small",
         ),
       );
@@ -1677,45 +1861,50 @@ function renderProject() {
     if (actions.childElementCount) bubble.append(actions);
     const request = m.permission_request;
     if (request?.id) {
-      const agent = v.members.find((item) => item.id === request.agent_id);
-      if (agent?.owner_id === me) {
-        const state = {
-          pending: t("等待机器主人批准", "Waiting for device owner approval"),
-          approved: request.operation
-            ? t("此操作已批准", "Operation approved")
-            : t("已批准一次续跑", "Approved for one resumed run"),
-          consumed: t("单次授权已使用", "One-time approval used"),
-          denied: t("申请已拒绝", "Request denied"),
-          expired: t("申请已过期", "Request expired"),
-          cancelled: t("申请已取消", "Request cancelled"),
-        }[request.state];
-        const permission = el("div", "project-message-permission");
-        if (state) permission.append(el("strong", "", state));
-        if (request.operation)
-          permission.append(projectPermissionDetails(request.operation));
-        if (request.state === "pending" && !readOnly) {
-          const decisions = el("div", "project-inspector-actions");
-          decisions.append(
-            button(
-              t("批准本次", "Approve once"),
-              () => confirmPermissionRequest(p.id, agent, request, true),
-              "small",
-            ),
-            button(
-              t("拒绝", "Deny"),
-              () => confirmPermissionRequest(p.id, agent, request, false),
-              "small",
-            ),
-          );
-          permission.append(decisions);
-        }
-        if (permission.childElementCount) bubble.append(permission);
-      }
+      const agent = current.members.find(
+        (item) => item.id === request.agent_id,
+      );
+      if (agent?.owner_id === me)
+        bubble.append(
+          projectPermissionCard(
+            p.id,
+            m,
+            agent,
+            readOnly || !!current.project.archived_at,
+          ),
+        );
     }
     const avatar = el("span", "avatar", baseSender.slice(0, 1));
     avatar.setAttribute("aria-hidden", "true");
     row.append(avatar, bubble);
-    msgs.append(row);
+    msgs.insertBefore(row, before);
+    return row;
+  };
+  visible.forEach((message) => insertMessage(message, v));
+  projectLiveElement(msgs, (latest) => {
+    const top = msgs.scrollTop;
+    let before = null;
+    let inserted = false;
+    for (const message of (latest.messages || []).filter(inChat).reverse()) {
+      const row = document.getElementById("project-message-" + message.id);
+      if (row && msgs.contains(row)) before = row;
+      else if (
+        message.permission_request?.id &&
+        message.permission_request.operation &&
+        latest.members.some(
+          (agent) =>
+            agent.id === message.permission_request.agent_id &&
+            agent.owner_id === me,
+        )
+      ) {
+        before = insertMessage(message, latest, before);
+        inserted = true;
+      }
+    }
+    if (inserted) {
+      msgs.querySelector(":scope > .empty")?.remove();
+      msgs.scrollTop = top;
+    }
   });
   chat.append(msgs);
   if (readOnly) {

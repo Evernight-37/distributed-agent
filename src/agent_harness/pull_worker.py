@@ -840,7 +840,9 @@ class Connector:
             token = match[1]
             result_path = directory / codex_approvals.RESULT_FILE.format(token)
             cancel_marker = directory / codex_approvals.CANCEL_FILE.format(token)
-            if result_path.exists() or result_path.is_symlink():
+            delivered_path = directory / codex_approvals.DELIVERED_FILE.format(token)
+            acked_path = directory / codex_approvals.ACKED_FILE.format(token)
+            if acked_path.exists() or result_path.is_symlink() or delivered_path.is_symlink():
                 continue
             operation, error = self._read_project_tool_action(path)
             if error:
@@ -849,7 +851,15 @@ class Connector:
                 digest = codex_approvals.operation_digest(operation)
             except (TypeError, ValueError):
                 continue
-            cancelling = cancelled or cancel_marker.exists()
+            prior = read_json(result_path, {}, tolerant=True)
+            delivered = read_json(delivered_path, {}, tolerant=True) == {"digest": digest}
+            cancelling = not delivered and (cancelled or cancel_marker.exists())
+            if not delivered and isinstance(prior, dict) and prior.get("digest") == digest:
+                if prior.get("decision") in ("denied", "cancelled", "expired"):
+                    continue
+                if prior.get("decision") == "approved" and not cancelling:
+                    continue
+            started = time.monotonic()
             try:
                 result = self.transport(
                     self.config,
@@ -859,17 +869,35 @@ class Connector:
                         "lease_id": job["lease_id"],
                         "approval_id": token,
                         "operation": operation,
-                        **({"cancel": True} if cancelling else {}),
+                        **({"delivered": True} if delivered else {"cancel": True} if cancelling else {}),
                     },
                 )
-            except (OSError, TimeoutError, urllib.error.URLError):
-                continue
+            except OSError as exc:
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 401, 403, 404, 410, 422):
+                    result = {"decision": "cancelled"}
+                else:
+                    if cancelled:
+                        receipt["native_approval_updates_pending"] = True
+                    continue
             except ValueError:
                 result = {"decision": "cancelled"}
             decision = result.get("decision") if isinstance(result, dict) else None
-            if cancelling:
-                decision = "cancelled"
-            if decision in {"approved", "denied", "cancelled"}:
+            if decision == "delivered" or delivered:
+                write_json(acked_path, {"decision": decision})
+                continue
+            remaining = result.get("remaining_ms") if isinstance(result, dict) else None
+            if decision in ("pending", "approved"):
+                if type(remaining) is not int or remaining < 0 or cancelling:
+                    decision = "cancelled"
+                else:
+                    # Use the time before the network call so transport latency
+                    # never extends the Hub's deadline, even with clock skew.
+                    write_json(
+                        result_path,
+                        {"decision": decision, "digest": digest, "valid_until": started + remaining / 1000},
+                    )
+                    continue
+            if decision in ("denied", "cancelled", "expired"):
                 write_json(result_path, {"decision": decision, "digest": digest})
 
     @staticmethod
@@ -1201,6 +1229,9 @@ class Connector:
                 job = receipt["job"]
                 job_id = str(job.get("job_id", job.get("id")))
                 if receipt.get("reported_terminal"):
+                    if receipt.pop("native_approval_updates_pending", False):
+                        self._service_native_approvals(receipt, True)
+                        write_json(path, receipt)
                     continue
                 # A local owner may have reconciled an unknown receipt to a confirmed terminal result.
                 if job_id in cancellations and (

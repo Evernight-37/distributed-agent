@@ -639,19 +639,31 @@ function updateCard() {
   const install = button(
     t("安装并重启", "Install and restart"),
     async () => {
-      await begin("update-apply", false);
+      await begin(false);
     },
     "primary",
   );
   const installAnyway = button(
     t("仍然安装并重启", "Install and restart anyway"),
     async () => {
-      await begin("update-apply", true);
+      await begin(true);
     },
   );
-  const rollback = button(t("回到上一版本", "Roll back"), async () => {
-    await begin("update-rollback", true);
-  });
+  const dismiss = button(
+    t("关闭失败提示", "Dismiss update error"),
+    async () => {
+      dismiss.disabled = true;
+      try {
+        await api("update-apply-dismiss");
+        base = { ...base, apply: null, apply_log: null };
+        render();
+      } catch (e) {
+        notify(e.message, true);
+      } finally {
+        dismiss.disabled = false;
+      }
+    },
+  );
   const discard = button(t("删除已下载的更新", "Delete download"), async () => {
     await api("update-discard");
     base = { ...base, staged: null };
@@ -661,40 +673,27 @@ function updateCard() {
   const open = button(t("打开下载页", "Open release page"), async () => {
     await api("update-open");
   });
-  for (const item of [
+  const updateActions = [
     fetchButton,
     install,
     installAnyway,
-    rollback,
+    dismiss,
     discard,
     open,
-  ])
-    item.classList.add("hidden");
-  actions.append(
-    check,
-    fetchButton,
-    install,
-    installAnyway,
-    rollback,
-    discard,
-    open,
-  );
+  ];
+  hideActions();
+  actions.append(check, ...updateActions);
   card.append(statusLine, scheduleField, actions);
 
-  async function begin(action, force) {
-    for (const item of [install, installAnyway, rollback]) item.disabled = true;
+  async function begin(force) {
+    for (const item of [install, installAnyway]) item.disabled = true;
     try {
-      const result = await api(action, { force });
+      const result = await api("update-apply", { force });
       notify(
-        action === "update-rollback"
-          ? t(
-              `正在回退到 ${result.version}，应用会自动重启。`,
-              `Rolling back to ${result.version}. The app will restart.`,
-            )
-          : t(
-              `正在安装 ${result.version}，应用会自动重启。`,
-              `Installing ${result.version}. The app will restart.`,
-            ),
+        t(
+          `正在安装 ${result.version}，应用会自动重启。`,
+          `Installing ${result.version}. The app will restart.`,
+        ),
       );
       await api("app-exit");
     } catch (e) {
@@ -705,8 +704,7 @@ function updateCard() {
         !String(e.originalMessage || e.message).includes("会中断"),
       );
     } finally {
-      install.disabled = false;
-      rollback.disabled = false;
+      for (const item of [install, installAnyway]) item.disabled = false;
     }
   }
 
@@ -720,22 +718,14 @@ function updateCard() {
   }
 
   function hideActions() {
-    for (const item of [
-      fetchButton,
-      install,
-      installAnyway,
-      rollback,
-      discard,
-      open,
-    ])
-      item.classList.add("hidden");
+    for (const item of updateActions) item.classList.add("hidden");
   }
 
   // One situation, one line, one primary action. Three independent facts feed
   // this card — the release check, the downloaded artifact, the last apply — and
   // they are ranked instead of painted over each other:
   //
-  //   last apply failed   -> why it failed + rollback
+  //   last apply failed   -> why it failed + dismiss
   //   downloading         -> progress, nothing else
   //   download failed     -> the error + retry
   //   downloaded (newer)  -> install + delete
@@ -759,8 +749,8 @@ function updateCard() {
     if (s.apply && s.apply.confirmed === false) {
       statusLine.className = "error small";
       statusLine.textContent = t(
-        `上次更新没有生效：期望运行 ${s.apply.expected}，当前是 ${s.apply.running}。可以回到之前的版本。`,
-        `The update did not take effect. Expected ${s.apply.expected}, running ${s.apply.running}. You can roll back.`,
+        `上次更新没有生效。期望运行 ${s.apply.expected}，当前运行 ${s.apply.running}。`,
+        `The update did not take effect. Expected ${s.apply.expected}, running ${s.apply.running}.`,
       );
       if (s.apply.expected_build) {
         const expected = s.apply.expected_build.slice(0, 12);
@@ -771,7 +761,7 @@ function updateCard() {
           ` Expected build ${expected}, running ${running}.`,
         );
       }
-      rollback.classList.remove("hidden");
+      dismiss.classList.remove("hidden");
       if (s.apply_log?.path) {
         const line = (s.apply_log.lines || []).at(-1) || t("尚未写入", "empty");
         statusLine.textContent += t(

@@ -8,11 +8,16 @@ import re
 import secrets
 import time
 from agent_harness.collaboration_store import uid, digest
+from agent_harness.codex_approvals import FEATURE as CODEX_APPROVAL_FEATURE
 from agent_harness.protocol import hub_advertisement
 from agent_harness.common import REASONING_LEVELS, read_json, write_json
 from agent_harness.execution_approvals import execution_decisions, valid_execution_digest
 from agent_harness.health import report as health_report
-from agent_harness.native_approvals import DSH_APPROVAL_FEATURE, device_request as native_approval_request
+from agent_harness.native_approvals import (
+    DSH_APPROVAL_FEATURE,
+    OPEN_APPROVAL,
+    device_request as native_approval_request,
+)
 from agent_harness.usage import execution_telemetry
 
 TERMINAL = {
@@ -202,7 +207,7 @@ class PullBackend:
                 "agent_attachment_approval_v1",
                 "project_action_tools_v1",
                 "project_file_delivery_v1",
-                "codex_native_approvals_v1",
+                CODEX_APPROVAL_FEATURE,
                 DSH_APPROVAL_FEATURE,
             ],
             "owner_commands": commands,
@@ -636,7 +641,7 @@ class PullBackend:
                 )
                 if state in TERMINAL:
                     closed = db.execute(
-                        "UPDATE native_approvals SET state='cancelled',decided_at=? WHERE job_id=? AND state='pending'",
+                        f"UPDATE native_approvals SET state='cancelled',decided_at=? WHERE job_id=? AND {OPEN_APPROVAL}",
                         (time.time(), row["id"]),
                     )
                     if closed.rowcount:
@@ -794,6 +799,19 @@ class PullBackend:
                 "INSERT INTO pull_bindings VALUES(?,?,?) ON CONFLICT(agent_id) DO UPDATE SET stages=excluded.stages,templates=excluded.templates",
                 (agent, json.dumps(stages), json.dumps(templates)),
             )
+        closed = db.execute(
+            "UPDATE native_approvals SET state='cancelled',decided_at=? "
+            f"WHERE node=? AND {OPEN_APPROVAL} AND agent_id IN ("
+            "SELECT id FROM agents WHERE node=? AND (enabled=0 OR configuring=1 OR dsh_native_approvals=2)) "
+            "RETURNING source_task_id,project_id",
+            (time.time(), device["node"], device["node"]),
+        ).fetchall()
+        for project in {row["project_id"] for row in closed}:
+            self.store.emit_account_event(db, [device["owner_id"]], "permission", project)
+        for task_id in {row["source_task_id"] for row in closed}:
+            task = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if task:
+                self.store.emit_task_event(db, task)
 
     def _job_binding(self, db, row):
         a = db.execute(

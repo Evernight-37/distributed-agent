@@ -161,7 +161,7 @@ class DesktopSettingsActions:
             "update-download-status",
             "update-discard",
             "update-apply",
-            "update-rollback",
+            "update-apply-dismiss",
             "update-schedule-save",
             "update-open",
             "proxy-save",
@@ -447,10 +447,10 @@ class DesktopSettingsActions:
             from agent_harness import updates
 
             return updates.apply(self.bridge.root, force=bool(data.get("force")), busy=self._active_work)
-        if action == "update-rollback":
+        if action == "update-apply-dismiss":
             from agent_harness import updates
 
-            return updates.rollback(self.bridge.root, force=bool(data.get("force")), busy=self._active_work)
+            return updates.dismiss_apply(self.bridge.root)
         if action == "update-schedule-save":
             from agent_harness import updates
 

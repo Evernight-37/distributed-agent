@@ -624,7 +624,6 @@ def build_parser():
         action="store_true",
         help="Retry activation of an already installed verified release",
     )
-    commands.add_parser("rollback", help="Return to the previous installed Linux receiver")
     internal_mcp = commands.add_parser("mcp-stdio", help="Internal MCP bridge; managed automatically")
     internal_mcp.add_argument("--grant", required=True)
     internal_mcp.add_argument("--network")
@@ -709,10 +708,6 @@ def main(argv=None):
         from agent_harness.linux_upgrade import upgrade
 
         result = upgrade(args.root, args.bundle, args.sha256, refresh_mcp_launchers, retry=args.retry)
-    elif args.command == "rollback":
-        from agent_harness.linux_upgrade import rollback
-
-        result = rollback(args.root, refresh_mcp_launchers)
     elif args.command == "mcp-stdio":
         from agent_harness.mcp_adapter import main as mcp_main
 

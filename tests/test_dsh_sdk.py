@@ -1,5 +1,9 @@
 import json
+import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -61,7 +65,8 @@ class DshSdkTests(unittest.TestCase):
         self.assertEqual(operations["b"][1]["changes"], [str(self.directory / "output.txt")])
         token, operation = operations["a"]
         write_json(
-            self.directory / RESULT_FILE.format(token), {"decision": "approved", "digest": operation_digest(operation)}
+            self.directory / RESULT_FILE.format(token),
+            {"decision": "approved", "digest": operation_digest(operation), "valid_until": time.monotonic() + 30},
         )
         self.turn.mailbox.poll()
         self.server.send.assert_called_once_with({"id": "one", "result": {"outcome": "allowed-once"}})
@@ -92,8 +97,9 @@ class DshSdkTests(unittest.TestCase):
 
         self.server.initialization = {"serverInfo": {"name": "deepseek-harness-sdk-runtime"}}
         self.server.call.side_effect = rpc
-        self.server.request.return_value = 6
+        self.server.request.side_effect = [5, 6]
         self.server.event.side_effect = [
+            {"id": 5, "result": {}},
             {
                 "method": "session.event",
                 "params": {
@@ -129,7 +135,10 @@ class DshSdkTests(unittest.TestCase):
         self.assertEqual(result, (0, False, False))
         self.assertEqual(
             [call.args[0] for call in self.server.call.call_args_list],
-            ["session/resume", "session/query", "session/working-directory/get", "session/prompt", "shutdown"],
+            ["session/resume", "session/query", "session/working-directory/get", "shutdown"],
+        )
+        self.assertEqual(
+            [call.args[0] for call in self.server.request.call_args_list], ["session/prompt", "session/wait"]
         )
 
     def test_sdk_deployment_uses_workspace_write_and_ask_instead_of_headless(self):
@@ -147,3 +156,133 @@ class DshSdkTests(unittest.TestCase):
         self.assertEqual(patch["permission"]["config"]["presets"]["workspace-write"]["approval"], "ask")
         self.assertEqual(patch["permission"]["config"]["presets"]["danger-full-access"]["approval"], "never")
         self.assertTrue(patch["schedule"]["disabled"])
+
+
+SDK_PEER = r"""
+import hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+
+def send(message):
+    print(json.dumps(message), flush=True)
+
+def event(session_id, kind, data):
+    send({"method": "session.event", "params": {
+        "sessionId": session_id, "event": {"type": kind, "data": data},
+    }})
+
+mode = sys.argv[1]
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request["method"]
+    with Path("requests").open("a", encoding="utf-8") as log:
+        print(method, file=log)
+    if method == "initialize":
+        if mode in {"cancel", "launcher_exit"}:
+            child = 'from pathlib import Path; import time; Path("child-ready").touch(); time.sleep(1.25); Path("child-survived").touch()'
+            subprocess.Popen([sys.executable, "-c", child])
+            while not Path("child-ready").exists():
+                time.sleep(0.01)
+            Path("cancel.json").touch()
+            if mode == "launcher_exit":
+                break
+            time.sleep(3)
+        elif mode == "initialize":
+            time.sleep(1.35)
+        elif mode == "wait":
+            time.sleep(0.55)
+        result = {"serverInfo": {"name": "deepseek-harness-sdk-runtime"}}
+    elif method == "session/query":
+        result = {"kind": "command", "execution": {"result": {"kind": "success"}}}
+    elif method == "session/working-directory/get":
+        result = {"cwd": os.getcwd()}
+    elif method == "session/prompt" and mode == "approval":
+        session = request["params"]["sessionId"]
+        event(session, "tool/call", {"callId": "c1", "name": "write", "arguments": '{"file_path":"example.txt"}'})
+        send({"method": "approval/request", "id": "a1", "params": {
+            "sessionId": session, "callId": "c1", "toolName": "write",
+        }})
+        time.sleep(1.25)
+        path, = Path().glob("native-approval-*.json")
+        operation = json.loads(path.read_text(encoding="utf-8"))["action"]
+        digest = hashlib.sha256(json.dumps(operation, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+        result_path = path.with_name(path.stem + "-result.json")
+        result_path.write_text(json.dumps({"decision": "denied", "digest": digest}), encoding="utf-8")
+        assert json.loads(sys.stdin.readline())["result"]["outcome"] == "rejected"
+        result = {}
+    elif method == "session/wait":
+        if mode == "wait":
+            time.sleep(0.7)
+        event(request["params"]["sessionId"], "turn/end", {"reason": {"kind": "completed"}})
+        result = {}
+    else:
+        result = {}
+    send({"id": request["id"], "result": result})
+    if method == "session/working-directory/get" and mode == "blocked_write":
+        time.sleep(3)
+"""
+
+
+class DshSdkProcessTests(unittest.TestCase):
+    def run_peer(self, mode, prompt="do work"):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        started = Mock()
+        before = time.monotonic()
+        outcome = dsh_sdk.run(
+            [sys.executable, "-u", "-c", SDK_PEER, mode],
+            str(directory),
+            os.environ,
+            subprocess.DEVNULL,
+            directory,
+            "previous-session",
+            prompt,
+            provider="deepseek-official",
+            model="deepseek-flash",
+            effort=None,
+            approvals=True,
+            seconds=1,
+            start=started,
+            emit=Mock(),
+        )
+        return outcome, (directory / "requests").read_text().splitlines(), started, time.monotonic() - before, directory
+
+    def test_slow_initialize_cannot_spend_a_second_budget_on_a_turn(self):
+        outcome, requests, started, elapsed, _ = self.run_peer("initialize")
+        self.assertEqual(outcome, (1, False, True))
+        self.assertEqual(requests, ["initialize"])
+        started.assert_not_called()
+        self.assertLess(elapsed, 2.0)
+
+    def test_cancel_during_initialize_reaps_the_sdk_tree_without_sending_a_turn(self):
+        directories = []
+        for mode in ("cancel", "launcher_exit"):
+            with self.subTest(mode=mode):
+                outcome, requests, started, elapsed, directory = self.run_peer(mode)
+                self.assertEqual(outcome, (1, True, False))
+                self.assertEqual(requests, ["initialize"])
+                started.assert_not_called()
+                self.assertLess(elapsed, 1.25)
+                self.assertTrue((directory / "child-ready").exists())
+                directories.append(directory)
+        time.sleep(1.25)
+        for directory in directories:
+            self.assertFalse((directory / "child-survived").exists())
+
+    def test_wait_uses_only_the_time_left_after_startup(self):
+        outcome, requests, started, _, _ = self.run_peer("wait")
+        self.assertEqual(outcome, (1, False, True))
+        self.assertIn("session/wait", requests)
+        started.assert_called_once()
+
+    def test_unresponsive_peer_cannot_block_a_large_prompt_write_past_the_deadline(self):
+        outcome, requests, started, elapsed, _ = self.run_peer("blocked_write", "x" * 1_000_000)
+        self.assertEqual(outcome, (1, False, True))
+        self.assertNotIn("session/prompt", requests)
+        started.assert_called_once()
+        self.assertLess(elapsed, 2.0)
+
+    def test_approval_pending_before_prompt_ack_pauses_the_budget(self):
+        outcome, requests, started, elapsed, _ = self.run_peer("approval")
+        self.assertEqual(outcome, (0, False, False))
+        self.assertEqual(requests[-3:], ["session/prompt", "session/wait", "shutdown"])
+        started.assert_called_once()
+        self.assertGreater(elapsed, 1.0)

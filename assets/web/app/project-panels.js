@@ -595,8 +595,7 @@ function appendRunDetails(parent, details = {}) {
     );
 }
 
-function projectRunEntry(view, entry, compact = false) {
-  const state = entry.state || entry.status;
+function projectRunSummary(view, entry) {
   const who = view.members.find((agent) => agent.id === entry.agent_id);
   const issue = String(entry.error || "").includes(
     "No working Codex executable",
@@ -606,25 +605,41 @@ function projectRunEntry(view, entry, compact = false) {
   const status =
     projectExecutionWaitStatus(entry, who) ||
     projectExecutionDisplayStatus(entry);
+  return [who?.name, status, issue].filter(Boolean).join(" · ");
+}
+function currentProjectRun(view, entry) {
+  return (
+    view.tasks?.find((item) => item.id === entry.id) ||
+    view.executions?.find((item) => item.id === entry.id) ||
+    entry
+  );
+}
+
+function projectRunEntry(view, entry, compact = false) {
+  const state = entry.state || entry.status;
   const title = entry.title || entry.template || entry.id;
   const row = el("div", "task project-inspector-row");
+  const summary = el("span", "muted small", projectRunSummary(view, entry));
   row.append(
     el("strong", "", title),
-    el(
-      "span",
-      "muted small",
-      [who?.name, status, issue].filter(Boolean).join(" · "),
-    ),
+    projectLiveElement(summary, (latest) => {
+      updateProjectStatusText(
+        summary,
+        projectRunSummary(latest, currentProjectRun(latest, entry)),
+      );
+    }),
   );
   const actions = el("div", "project-inspector-actions");
   actions.append(
     button(
       t("运行详情", "Run details"),
       () => {
-        if (entry.title) openProjectTaskTrace(view, entry);
+        const latest = currentProjectView(view);
+        const current = currentProjectRun(latest, entry);
+        if (current.title) openProjectTaskTrace(latest, current);
         else
           modal(title, (body, footer) => {
-            appendRunDetails(body, entry.run_details);
+            appendRunDetails(body, current.run_details);
             footer.append(button(t("关闭", "Close"), closeModal));
           });
       },
@@ -660,6 +675,7 @@ function projectRunEntry(view, entry, compact = false) {
 }
 
 function openProjectRuns(view) {
+  view = currentProjectView(view);
   const entries = [...(view.tasks || []), ...(view.executions || [])].sort(
     (a, b) => b.created_at - a.created_at,
   );

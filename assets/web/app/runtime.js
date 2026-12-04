@@ -71,11 +71,10 @@ async function refresh(force = false) {
     const active = document.activeElement,
       editing =
         active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName);
-    if (
-      (force || changed) &&
-      $("modalWrap").classList.contains("hidden") &&
-      (force || !editing)
-    ) {
+    const modalOpen = !$("modalWrap").classList.contains("hidden");
+    if (view && (editing || modalOpen)) {
+      if (changed) refreshProjectLiveStatus(view);
+    } else if ((force || changed) && !modalOpen && (force || !editing)) {
       S.dirty = false;
       if (S.page === "project") renderProject();
       else if (S.page === "dashboard") renderDashboard();

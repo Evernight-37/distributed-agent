@@ -5,7 +5,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -13,6 +12,8 @@ from pathlib import Path, PurePosixPath
 
 from agent_harness.common import lock, read_json, write_json
 from agent_harness.linux_service import ServiceManager
+from agent_harness.release_info import version as application_version
+from agent_harness.updates import is_newer
 
 
 VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+")
@@ -131,35 +132,14 @@ def _runtime(release):
     return python, script
 
 
-def _current_runtime(root):
-    """Return the active recorded runtime, falling back only before state exists."""
-    record = read_json(_record_path(root), {})
-    current = record.get("current") if isinstance(record, dict) else None
-    if current is not None:
-        if (
-            not isinstance(current, dict)
-            or not isinstance(current.get("release"), str)
-            or not isinstance(current.get("python"), str)
-        ):
-            raise ValueError("Linux 安装状态中的当前版本无效")
-        release = Path(current["release"]).expanduser().resolve()
-        python = Path(current["python"]).expanduser().resolve()
-        script_value = current.get("script")
-        script = Path(script_value).expanduser().resolve() if isinstance(script_value, str) and script_value else None
-        if not python.is_file() or (script is not None and not script.is_file()):
-            raise ValueError("Linux 安装状态中的运行路径无效")
-        return release, python, script
-    if getattr(sys, "frozen", False):
-        return (
-            Path(sys.executable).resolve().parent,
-            Path(sys.executable).resolve(),
-            None,
-        )
-    return (
-        Path(__file__).resolve().parent.parent,
-        Path(sys.executable).resolve(),
-        Path(__file__).resolve().parent / "linux_receiver.py",
-    )
+def _release_version(release):
+    for path in (release / "VERSION", release / "client" / "VERSION"):
+        if path.is_file():
+            version = path.read_text(encoding="utf-8").strip()
+            if not VERSION_PATTERN.fullmatch(version):
+                raise ValueError("升级包版本无效")
+            return version
+    return None
 
 
 def _bundle_marker(release):
@@ -181,33 +161,19 @@ def _refresh_launchers(refresh_launchers, root, executable, script):
     )
 
 
-def _record_runtime(release, executable, script):
+def _record_runtime(release, executable, script, version, activation_pending):
     return {
+        "version": version,
         "release": str(release),
         "python": str(executable),
         "script": str(script) if script is not None else None,
         "kind": "standalone" if script is None else "python",
+        "activation_pending": activation_pending,
     }
 
 
-def _runtime_from_record(value):
-    if (
-        not isinstance(value, dict)
-        or not isinstance(value.get("release"), str)
-        or not isinstance(value.get("python"), str)
-    ):
-        raise ValueError("Linux 安装状态无效")
-    release = Path(value["release"]).expanduser().resolve()
-    executable = Path(value["python"]).expanduser().resolve()
-    script_value = value.get("script")
-    script = Path(script_value).expanduser().resolve() if isinstance(script_value, str) and script_value else None
-    if not executable.is_file() or (script is not None and not script.is_file()):
-        raise ValueError("Linux 安装状态中的版本文件已不存在")
-    return release, executable, script
-
-
 def _prune_releases(releases, keep, limit=3):
-    """Keep current/previous plus the newest rollback candidates."""
+    """Keep the active release and up to two recent installations."""
 
     releases = Path(releases).resolve()
     keep = {Path(item).resolve() for item in keep}
@@ -235,6 +201,12 @@ def _prune_releases(releases, keep, limit=3):
 
 def upgrade(root, bundle, expected_sha256, refresh_launchers, retry=False):
     root = Path(root).resolve()
+    path = _record_path(root)
+    with lock(path.with_suffix(".lock")):
+        return _upgrade(root, bundle, expected_sha256, refresh_launchers, retry, path)
+
+
+def _upgrade(root, bundle, expected_sha256, refresh_launchers, retry, path):
     bundle = Path(bundle).expanduser().resolve()
     expected = expected_sha256.strip().lower()
     if not re.fullmatch(r"[0-9a-f]{64}", expected):
@@ -247,18 +219,28 @@ def upgrade(root, bundle, expected_sha256, refresh_launchers, retry=False):
     releases = root.parent / "releases"
     releases.mkdir(parents=True, exist_ok=True, mode=0o700)
     releases.chmod(0o700)
-    old_release, old_python, old_script = _current_runtime(root)
+    record = read_json(path, {})
+    current = record.get("current", {}) if isinstance(record, dict) else None
+    if not isinstance(current, dict):
+        raise ValueError("Linux 安装状态中的当前版本无效")
+    recorded_version = current.get("version")
+    if recorded_version is None and isinstance(current.get("release"), str):
+        recorded_version = _release_version(Path(current["release"]))
+    if recorded_version is not None and (
+        not isinstance(recorded_version, str) or not VERSION_PATTERN.fullmatch(recorded_version)
+    ):
+        raise ValueError("Linux 安装状态中的当前版本无效")
+    running = application_version()
+    current_version = recorded_version if is_newer(recorded_version, running) else running
     reused = False
     with tempfile.TemporaryDirectory(dir=releases) as temporary:
         unpacked = _extract(bundle, temporary)
-        version_file = unpacked / "VERSION"
-        if not version_file.is_file():
-            version_file = unpacked / "client" / "VERSION"
-        if not version_file.is_file():
+        version = _release_version(unpacked)
+        if not version:
             raise ValueError("升级包缺少 VERSION")
-        version = version_file.read_text(encoding="utf-8").strip()
-        if not VERSION_PATTERN.fullmatch(version):
-            raise ValueError("升级包版本无效")
+        retry_activation = retry and current.get("activation_pending") and current.get("version") == version
+        if not is_newer(version, current_version) and not (retry_activation and version == current_version):
+            raise ValueError("只能升级到更高版本，或使用 --retry 重试未完成的升级")
         destination = releases / version
         if destination.exists():
             if not retry:
@@ -286,24 +268,19 @@ def upgrade(root, bundle, expected_sha256, refresh_launchers, retry=False):
             raise RuntimeError(message) from exc
     new_python, new_script = _runtime(destination)
     new_manager = ServiceManager(root, new_python, new_script)
-    old_manager = ServiceManager(root, old_python, old_script)
+    with quiesced_receivers(root):
+        # A restarted service may touch the data before install() reports an error.
+        # Record the target first so recovery cannot select an older runtime.
+        current = _record_runtime(destination, new_python, new_script, version, activation_pending=True)
+        write_json(path, {"current": current})
+        path.chmod(0o600)
+        _refresh_launchers(refresh_launchers, root, new_python, new_script)
+        new_manager.install()
+        current["activation_pending"] = False
+        write_json(path, {"current": current})
+        path.chmod(0o600)
     try:
-        with quiesced_receivers(root):
-            _refresh_launchers(refresh_launchers, root, new_python, new_script)
-            new_manager.install()
-    except Exception:
-        _refresh_launchers(refresh_launchers, root, old_python, old_script)
-        old_manager.install()
-        raise
-    record = {
-        "current": _record_runtime(destination, new_python, new_script),
-        "previous": _record_runtime(old_release, old_python, old_script),
-    }
-    path = _record_path(root)
-    write_json(path, record)
-    path.chmod(0o600)
-    try:
-        _prune_releases(releases, {destination, old_release})
+        _prune_releases(releases, {destination})
     except OSError:
         # A stale release held by another process is harmless. A later
         # successful upgrade will retry retention without blocking service.
@@ -311,38 +288,5 @@ def upgrade(root, bundle, expected_sha256, refresh_launchers, retry=False):
     return {
         "version": version,
         "release": str(destination),
-        "rollback_available": True,
         "reused": reused,
     }
-
-
-def rollback(root, refresh_launchers):
-    root = Path(root).resolve()
-    path = _record_path(root)
-    record = read_json(path, {})
-    previous = record.get("previous") if isinstance(record, dict) else None
-    current = record.get("current") if isinstance(record, dict) else None
-    if not isinstance(previous, dict) or not isinstance(current, dict):
-        raise ValueError("没有可回滚的 Linux 接收端版本")
-    try:
-        _, python, script = _runtime_from_record(previous)
-    except ValueError as exc:
-        raise ValueError("上一版本文件已不存在，无法回滚") from exc
-    if active_jobs(root):
-        raise RuntimeError("仍有未结束任务；请等待完成后回滚")
-    try:
-        _, current_python, current_script = _runtime_from_record(current)
-    except ValueError:
-        current_python = current_script = None
-    try:
-        with quiesced_receivers(root):
-            _refresh_launchers(refresh_launchers, root, python, script)
-            ServiceManager(root, python, script).install()
-    except Exception:
-        if current_python is not None:
-            _refresh_launchers(refresh_launchers, root, current_python, current_script)
-            ServiceManager(root, current_python, current_script).install()
-        raise
-    write_json(path, {"current": previous, "previous": current})
-    path.chmod(0o600)
-    return {"release": previous.get("release"), "rollback_available": True}

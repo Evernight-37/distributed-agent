@@ -351,12 +351,15 @@ def _sha256_file(path):
     return digest.hexdigest()
 
 
-def verify_staged(root):
+def verify_staged(root, record=None):
     """Re-hash a staged artifact; returns None when it is intact."""
-    record = staged(root)
+    if record is None:
+        record = staged(root)
     if not record:
         return "没有已下载的更新"
     path = pending_dir(root) / record["file"]
+    if not path.is_file():
+        return "安装包不存在，请重新下载"
     if _sha256_file(path).lower() != str(record.get("sha256")).lower():
         return "已下载的安装包与校验值不一致"
     return None
@@ -405,8 +408,10 @@ def _set_state(root, **values):
 def download_state(root):
     with _STATE_LOCK:
         state = dict(_STATE.get(_key(root)) or {"status": "idle"})
-    record = staged(root)
-    if record and state.get("status") not in {"downloading", "verifying"}:
+    if state.get("status") in {"downloading", "verifying"}:
+        return state
+    record = offered_staged(root)
+    if record:
         state.update(
             status="ready",
             version=record.get("version"),
@@ -414,6 +419,8 @@ def download_state(root):
             path=str(pending_dir(root) / record["file"]),
             total=record.get("size"),
         )
+    elif state.get("status") == "ready":
+        return {"status": "idle"}
     return state
 
 
@@ -436,6 +443,8 @@ def download(
     version = tag or document.get("latest_version")
     if not version:
         raise ValueError("还没有检查到可下载的版本")
+    if not is_newer(version, application_version()):
+        raise ValueError("只能下载比当前版本更新的安装包")
     release = (fetch or fetch_release)(version)
     asset = select_asset(release.get("assets"), version, system, machine, layout)
     sha256 = asset["sha256"]
@@ -871,15 +880,16 @@ def _running_build():
 def mark_running(root):
     """Confirm the applied version is the one now running, then forget it.
 
-    A mismatch keeps the marker: it is the only record of which version to fall
-    back to, and the settings page offers that fallback exactly in this case.
-    Clearing it here made the offer unusable — by the time the user clicked, the
-    version it needed was gone.
+    Keep a failed apply visible until the user dismisses or retries it.
     """
     record = apply_state(root)
     if not record:
         return None
     wanted, running = record["to_version"], application_version()
+    if is_newer(str(running), str(wanted)):
+        apply_marker_path(root).unlink(missing_ok=True)
+        offered_staged(root, running)
+        return None
     version_matches = str(wanted).lstrip("v") == str(running).lstrip("v")
     expected_build = record.get("to_build")
     running_build = None
@@ -890,8 +900,7 @@ def mark_running(root):
             pass
     if version_matches and (not expected_build or expected_build == running_build):
         apply_marker_path(root).unlink(missing_ok=True)
-        # The installed artifact is no longer an offer: it is this version.
-        _forget_staged(root)
+        offered_staged(root, running)
         return {"confirmed": True, "version": record.get("to_version")}
     result = {"confirmed": False, "expected": wanted, "running": running}
     if version_matches and expected_build:
@@ -932,7 +941,8 @@ def snapshot_before_update(root, to_version):
 
     source = Path(root)
     profiles = source / "profiles"
-    if not profiles.is_dir():
+    database = source / "team-service" / "collaboration.sqlite3"
+    if not profiles.is_dir() and not database.is_file():
         return None
     destination = source / "backups" / ("pre-update-" + application_version() + "-to-" + str(to_version))
     try:
@@ -940,7 +950,6 @@ def snapshot_before_update(root, to_version):
         for path in profiles.glob("*.json"):
             if path.is_file():
                 shutil.copy2(path, destination / path.name)
-        database = source / "team-service" / "collaboration.sqlite3"
         if database.is_file():
             from agent_harness.storage import create_database_backup
 
@@ -950,26 +959,26 @@ def snapshot_before_update(root, to_version):
     return destination
 
 
-def apply(root, installer=None, version=None, target=None, pid=None, force=False, busy=None, spawn=None):
+def apply(root, target=None, pid=None, force=False, busy=None, spawn=None):
     """Launch the helper that installs a verified artifact after this exits."""
     import os
     import subprocess
 
-    record = staged(root) if installer is None else {"file": Path(installer).name, "version": version}
+    record = staged(root)
     if not record:
         raise ValueError("没有已下载并校验的更新")
-    installer_path = Path(installer) if installer else pending_dir(root) / record["file"]
-    if not installer_path.is_file():
-        raise ValueError("安装包不存在，请重新下载")
-    if installer is None:
-        problem = verify_staged(root)
-        if problem:
-            raise ValueError(problem)
+    to_version = str(record.get("version") or "").lstrip("v")
+    current = application_version()
+    if not is_newer(to_version, current):
+        raise ValueError("只能安装比当前版本更新的安装包")
+    installer_path = pending_dir(root) / record["file"]
+    problem = verify_staged(root, record)
+    if problem:
+        raise ValueError(problem)
     if busy:
         active = [item for item in busy() if item]
         if active and not force:
             raise ValueError("正在进行的任务会中断：" + "、".join(active[:3]))
-    to_version = str(version or record.get("version") or "").lstrip("v")
     to_build = _archive_build(installer_path, to_version)
     snapshot = snapshot_before_update(root, to_version)
     target, launcher = apply_target(target)
@@ -979,9 +988,6 @@ def apply(root, installer=None, version=None, target=None, pid=None, force=False
     if layout == "portable" and installer_path.suffix.lower() == ".zip":
         stale = plan_stale_files(target, installer_path)
         if stale:
-            # The directory exists when download() ran, but apply() is also called
-            # with an explicitly supplied archive (rollback, tests, tooling).
-            pending_dir(root).mkdir(parents=True, exist_ok=True)
             prune_file = pending_dir(root) / ("prune-" + to_version + ".txt")
             prune_file.write_text("\n".join(stale) + "\n", encoding="utf-8", newline="\n")
     script = write_helper(
@@ -990,7 +996,7 @@ def apply(root, installer=None, version=None, target=None, pid=None, force=False
     write_json(
         apply_marker_path(root),
         {
-            "from_version": application_version(),
+            "from_version": current,
             "to_version": to_version,
             **({"to_build": to_build} if to_build else {}),
             "installer": str(installer_path),
@@ -1034,15 +1040,3 @@ def apply(root, installer=None, version=None, target=None, pid=None, force=False
         apply_marker_path(root).unlink(missing_ok=True)
         raise
     return {"started": True, "helper": str(script), "pid": child.pid, "version": to_version}
-
-
-def rollback(root, force=False, busy=None):
-    """Download and apply the release that was running before the last apply."""
-    record = apply_state(root)
-    if not record or not record.get("from_version"):
-        raise ValueError("没有可以回退的上一个版本")
-    previous = str(record["from_version"])
-    if str(previous).lstrip("v") == str(application_version()).lstrip("v"):
-        raise ValueError("当前已经运行在这个版本上")
-    downloaded = download(root, tag="v" + previous.lstrip("v"))
-    return apply(root, version=downloaded["version"], force=force, busy=busy)

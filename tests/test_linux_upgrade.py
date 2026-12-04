@@ -50,7 +50,12 @@ def standalone_members(version="1.2.0"):
 
 
 class LinuxUpgradeTests(unittest.TestCase):
-    def test_release_retention_preserves_current_previous_and_one_candidate(self):
+    def setUp(self):
+        running_version = patch.object(linux_upgrade, "application_version", return_value="1.0.0")
+        running_version.start()
+        self.addCleanup(running_version.stop)
+
+    def test_release_retention_preserves_current_and_recent_installations(self):
         with tempfile.TemporaryDirectory() as directory:
             releases = Path(directory)
             paths = []
@@ -150,14 +155,14 @@ class LinuxUpgradeTests(unittest.TestCase):
             ):
                 result = linux_upgrade.upgrade(root, bundle, digest, refresh)
             self.assertEqual(result["version"], "1.1.0")
-            self.assertTrue(result["rollback_available"])
             run.assert_not_called()
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0].installs, 1)
             state = read_json(root.parent / "install-state.json")
             encoded = json.dumps(state)
-            self.assertIn("current", state)
-            self.assertIn("previous", state)
+            self.assertEqual(set(state), {"current"})
+            self.assertEqual(state["current"]["version"], "1.1.0")
+            self.assertFalse(state["current"]["activation_pending"])
             self.assertNotIn("private_key", encoded)
             self.assertNotIn("device_token", encoded)
             self.assertEqual(refresh.call_count, 1)
@@ -194,12 +199,13 @@ class LinuxUpgradeTests(unittest.TestCase):
             self.assertEqual(state["current"]["kind"], "standalone")
             self.assertIsNone(state["current"]["script"])
 
-    def test_recorded_current_runtime_is_previous_for_consecutive_upgrade(self):
+    def test_upgrade_rejects_bundle_older_than_recorded_release(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             root.mkdir(parents=True)
             current = Path(directory) / "actual-current"
             current_python, current_script = self.make_runtime(current)
+            (current / "client" / "VERSION").write_text("1.3.0", encoding="utf-8")
             (root.parent / "install-state.json").write_text(
                 json.dumps(
                     {
@@ -215,27 +221,12 @@ class LinuxUpgradeTests(unittest.TestCase):
             bundle = Path(directory) / "bundle.tar.gz"
             make_tar(bundle, valid_members("1.2.0"))
             digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
-            managers = []
-
-            class FakeManager:
-                def __init__(self, *args):
-                    self.args = args
-                    managers.append(self)
-
-                def install(self):
-                    pass
-
-            with (
-                patch.object(linux_upgrade, "ServiceManager", FakeManager),
-                patch.object(linux_upgrade.subprocess, "run"),
-            ):
-                linux_upgrade.upgrade(root, bundle, digest, lambda *a, **k: [])
-            self.assertEqual(
-                managers[1].args[1:],
-                (current_python.resolve(), current_script.resolve()),
-            )
-            state = read_json(root.parent / "install-state.json")
-            self.assertEqual(state["previous"]["release"], str(current.resolve()))
+            with patch.object(linux_upgrade, "ServiceManager") as manager:
+                for retry in (False, True):
+                    with self.assertRaisesRegex(ValueError, "只能升级到更高版本"):
+                        linux_upgrade.upgrade(root, bundle, digest, lambda *a, **k: [], retry=retry)
+                manager.assert_not_called()
+            self.assertFalse((root.parent / "releases" / "1.2.0").exists())
 
     def test_retry_reuses_only_matching_failed_release(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -259,11 +250,15 @@ class LinuxUpgradeTests(unittest.TestCase):
                 patch.object(linux_upgrade, "ServiceManager", FakeManager),
                 patch.object(linux_upgrade.subprocess, "run") as install,
             ):
+                marker = destination / ".foolship-bundle-sha256"
+                marker.write_text("0" * 64 + "\n", encoding="ascii")
+                with self.assertRaisesRegex(ValueError, "无法安全匹配"):
+                    linux_upgrade.upgrade(root, bundle, digest, lambda *a, **k: [], retry=True)
+                marker.write_text(digest + "\n", encoding="ascii")
                 result = linux_upgrade.upgrade(root, bundle, digest, lambda *a, **k: [], retry=True)
             self.assertTrue(result["reused"])
             install.assert_not_called()
-            (destination / ".foolship-bundle-sha256").write_text("0" * 64 + "\n", encoding="ascii")
-            with self.assertRaisesRegex(ValueError, "无法安全匹配"):
+            with self.assertRaisesRegex(ValueError, "只能升级到更高版本"):
                 linux_upgrade.upgrade(root, bundle, digest, lambda *a, **k: [], retry=True)
 
     def test_install_and_cleanup_failures_preserve_original_cause(self):
@@ -290,7 +285,7 @@ class LinuxUpgradeTests(unittest.TestCase):
                     linux_upgrade.upgrade(root, bundle, digest, lambda *a, **k: [])
             self.assertIs(caught.exception.__cause__, install_error)
 
-    def test_failed_switch_reinstalls_old_service_and_launcher(self):
+    def test_failed_activation_only_retries_the_new_service_and_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "data"
             root.mkdir(parents=True)
@@ -302,11 +297,9 @@ class LinuxUpgradeTests(unittest.TestCase):
             class FakeManager:
                 def __init__(self, *args):
                     self.should_fail = len(calls) == 0
-                    self.installs = 0
-                    calls.append(self)
+                    calls.append(args)
 
                 def install(self):
-                    self.installs += 1
                     if self.should_fail:
                         raise RuntimeError("new service failed")
 
@@ -317,80 +310,17 @@ class LinuxUpgradeTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "new service failed"):
                     linux_upgrade.upgrade(root, bundle, digest, refresh)
+                state_path = root.parent / "install-state.json"
+                self.assertTrue(read_json(state_path)["current"]["activation_pending"])
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(refresh.call_count, 1)
+                with self.assertRaisesRegex(ValueError, "只能升级到更高版本"):
+                    linux_upgrade.upgrade(root, bundle, digest, refresh)
+                result = linux_upgrade.upgrade(root, bundle, digest, refresh, retry=True)
+            self.assertTrue(result["reused"])
+            self.assertFalse(read_json(state_path)["current"]["activation_pending"])
             self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[1].installs, 1)
-            self.assertEqual(refresh.call_count, 2)
-
-    def test_rollback_requires_existing_previous_runtime(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "data"
-            root.mkdir(parents=True)
-            state = root.parent / "install-state.json"
-            state.write_text(
-                json.dumps(
-                    {
-                        "current": {"release": "new"},
-                        "previous": {
-                            "release": "old",
-                            "python": "/missing/python",
-                            "script": "/missing/script",
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(ValueError, "不存在"):
-                linux_upgrade.rollback(root, lambda *a, **k: [])
-
-    def test_failed_rollback_restores_current_service_and_launcher(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "data"
-            root.mkdir(parents=True)
-            previous = Path(directory) / "previous"
-            current = Path(directory) / "current"
-            for release in (previous, current):
-                (release / ".venv/bin").mkdir(parents=True)
-                (release / "client").mkdir()
-                (release / ".venv/bin/python").write_text("python", encoding="utf-8")
-                (release / "client/linux_receiver.py").write_text("# receiver", encoding="utf-8")
-            (root.parent / "install-state.json").write_text(
-                json.dumps(
-                    {
-                        "current": {
-                            "release": str(current),
-                            "python": str(current / ".venv/bin/python"),
-                            "script": str(current / "client/linux_receiver.py"),
-                        },
-                        "previous": {
-                            "release": str(previous),
-                            "python": str(previous / ".venv/bin/python"),
-                            "script": str(previous / "client/linux_receiver.py"),
-                        },
-                    }
-                ),
-                encoding="utf-8",
-            )
-            managers = []
-
-            class FakeManager:
-                def __init__(self, *args):
-                    self.fail = not managers
-                    self.installs = 0
-                    managers.append(self)
-
-                def install(self):
-                    self.installs += 1
-                    if self.fail:
-                        raise RuntimeError("old service failed")
-
-            with (
-                patch.object(linux_upgrade, "ServiceManager", FakeManager),
-                patch.object(linux_upgrade, "refresh_launchers", create=True) as refresh,
-            ):
-                with self.assertRaisesRegex(RuntimeError, "old service failed"):
-                    linux_upgrade.rollback(root, refresh)
-            self.assertEqual(len(managers), 2)
-            self.assertEqual(managers[1].installs, 1)
+            self.assertEqual(calls[0], calls[1])
             self.assertEqual(refresh.call_count, 2)
 
 

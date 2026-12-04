@@ -14,7 +14,7 @@ from pathlib import Path
 from agent_harness.common import lock
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 BACKUP_RETENTION = 5
 
 
@@ -460,6 +460,10 @@ def _v16_layout_current(connection):
     return all("dsh_native_approvals" in _columns(connection, table) for table in ("agents", "pull_jobs"))
 
 
+def _v17_layout_current(connection):
+    return "delivery" in _columns(connection, "native_approvals")
+
+
 def _private(path, directory=False):
     try:
         os.chmod(path, 0o700 if directory else 0o600)
@@ -506,6 +510,8 @@ def _integrity(connection):
             raise RuntimeError("协作数据库缺少逐项审批字段")
         if not _v16_layout_current(connection):
             raise RuntimeError("协作数据库缺少 DSH 审批能力字段")
+        if not _v17_layout_current(connection):
+            raise RuntimeError("协作数据库缺少审批送达状态")
 
 
 def inspect_database(database):
@@ -652,6 +658,7 @@ def migrate_database(database, backup_root=None):
                 and _v14_layout_current(connection)
                 and _v15_layout_current(connection)
                 and _v16_layout_current(connection)
+                and _v17_layout_current(connection)
             ):
                 _integrity(connection)
                 _private(database)
@@ -883,6 +890,17 @@ def migrate_database(database, backup_root=None):
                         (16, time.time()),
                     )
                     connection.execute("PRAGMA user_version=16")
+                if current < 17 or not _v17_layout_current(connection):
+                    if not _v17_layout_current(connection):
+                        connection.execute(
+                            "ALTER TABLE native_approvals ADD COLUMN delivery TEXT "
+                            "CHECK(delivery IN ('waiting','issued','delivered'))"
+                        )
+                    connection.execute(
+                        "INSERT OR REPLACE INTO schema_migrations(version,applied_at) VALUES(?,?)",
+                        (17, time.time()),
+                    )
+                    connection.execute("PRAGMA user_version=17")
                 connection.commit()
                 _integrity(connection)
                 connection.execute("PRAGMA journal_mode=WAL")

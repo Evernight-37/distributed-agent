@@ -95,6 +95,10 @@ const projectPanels = fs.readFileSync(
   path.join(__dirname, "../assets/web/app/project-panels.js"),
   "utf8",
 );
+const runtime = fs.readFileSync(
+  path.join(__dirname, "../assets/web/app/runtime.js"),
+  "utf8",
+);
 const dashboard = fs.readFileSync(
   path.join(__dirname, "../assets/web/app/dashboard.js"),
   "utf8",
@@ -103,6 +107,42 @@ assert.doesNotMatch(
   dashboard + project,
   /"employee-(?:create|configure|dispatch)"/,
 );
+
+function element(tag, style, text = "") {
+  return {
+    tag,
+    tagName: tag.toUpperCase(),
+    style,
+    text,
+    dataset: {},
+    children: [],
+    get textContent() {
+      return this.text;
+    },
+    set textContent(value) {
+      this.text = value;
+    },
+    append(...nodes) {
+      this.children.push(...nodes);
+    },
+    removeChild(node) {
+      this.children = this.children.filter((child) => child !== node);
+    },
+    replaceChildren(...nodes) {
+      this.children = nodes;
+    },
+    setAttribute(name, value) {
+      this[name] = value;
+    },
+    querySelectorAll(selector) {
+      assert.equal(selector, "[data-project-live]");
+      return this.children.flatMap((child) => [
+        ...(Object.hasOwn(child, "data-project-live") ? [child] : []),
+        ...(child.querySelectorAll?.(selector) || []),
+      ]);
+    },
+  };
+}
 
 async function checkProjectAgentForms() {
   const server = "https://team.example";
@@ -130,22 +170,6 @@ async function checkProjectAgentForms() {
       ],
     },
   };
-  function element(tag, _style, text) {
-    return {
-      tag,
-      text,
-      children: [],
-      append(...nodes) {
-        this.children.push(...nodes);
-      },
-      replaceChildren(...nodes) {
-        this.children = nodes;
-      },
-      setAttribute(name, value) {
-        this[name] = value;
-      },
-    };
-  }
   let actionBar;
   let modalBody;
   let fields;
@@ -154,6 +178,8 @@ async function checkProjectAgentForms() {
   let workspaceCommand;
   const calls = [];
   let failWorkOnce = false;
+  let permissionResult;
+  const notifications = [];
   const copied = [];
   const jumped = [];
   const context = vm.createContext({
@@ -186,7 +212,7 @@ async function checkProjectAgentForms() {
       }),
     },
     note() {},
-    notify() {},
+    notify: (...args) => notifications.push(args),
     deviceName: () => "设备 A",
     serviceName: (name) => name,
     refresh: async () => {},
@@ -202,6 +228,7 @@ async function checkProjectAgentForms() {
         return { id: payload.command_id, state: "applied" };
       if (action === "workspace-picker") return { path: "D:\\work" };
       if (action === "dashboard") return state.dash;
+      if (action === "permission-decide") return permissionResult;
       if (action === "new-project") return { id: "project-new" };
       if (action === "project")
         return { ...view, workspaces: [{ node: "worker-a", status: "ready" }] };
@@ -380,6 +407,14 @@ async function checkProjectAgentForms() {
   assert.equal(modalTitle, "Deny this operation");
   await findButton("Confirm denial").click();
   assert.equal(calls.at(-1)[1].approve, false);
+  permissionResult = { state: "expired" };
+  context.confirmPermissionRequest("project-a", agent, oneOperation, true);
+  await findButton("Confirm approval").click();
+  assert.deepEqual(notifications.at(-1), ["Request expired", true]);
+  permissionResult = { state: "cancelled" };
+  context.confirmPermissionRequest("project-a", agent, oneOperation, true);
+  await findButton("Confirm approval").click();
+  assert.deepEqual(notifications.at(-1), ["Request cancelled", true]);
   const scopedDetails = context.projectPermissionDetails({
     kind: "file",
     changes: ["D:\\work\\old.txt", "D:\\work\\new.txt"],
@@ -395,13 +430,14 @@ async function checkProjectAgentForms() {
     ],
   );
   english = false;
+  const previousModalTitle = modalTitle;
   context.confirmPermissionRequest(
     "project-a",
     agent,
     { ...oneOperation, state: "cancelled" },
     true,
   );
-  assert.equal(modalTitle, "Deny this operation");
+  assert.equal(modalTitle, previousModalTitle);
 
   const admin = { id: "agent-admin", name: "管理员小蓝" };
   const traceView = {
@@ -541,11 +577,7 @@ async function checkProjectAgentForms() {
     ),
   );
   context.openProjectWorkDetail(activeView, activeWork);
-  assert.ok(
-    modalBody.children.some(
-      (item) => item.text === "执行记录 · 等待执行机器所有者审批",
-    ),
-  );
+  assert.match(JSON.stringify(modalBody), /执行记录 · 等待执行机器所有者审批/);
 
   english = true;
   activeTask.wait_reason = "workspace_busy";
@@ -577,6 +609,27 @@ async function checkProjectAgentForms() {
   delete agent.online;
   english = false;
 
+  const staleCard = workCard();
+  const staleRun = runEntry();
+  const originalView = state.view;
+  state.view = {
+    ...activeView,
+    tasks: [{ ...activeTask, title: "最新运行", state: "completed" }],
+    work: {
+      items: [{ ...activeWork, title: "最新交付", status: "delivered" }],
+    },
+  };
+  findIn(staleCard, "查看详情").click();
+  assert.equal(modalTitle, "最新交付");
+  assert.match(JSON.stringify(modalBody), /状态 · 已交付/);
+  findIn(staleRun, "运行详情").click();
+  assert.equal(modalTitle, "最新运行");
+  assert.match(JSON.stringify(modalBody), /状态 · 已完成/);
+  context.openProjectRuns(activeView);
+  assert.match(JSON.stringify(modalBody), /最新运行/);
+  assert.match(JSON.stringify(modalBody), /已完成/);
+  state.view = originalView;
+
   const draftCard = context.projectWorkCard(workView, "draft", {
     id: "draft-card-a",
     title: "发布草稿",
@@ -588,6 +641,24 @@ async function checkProjectAgentForms() {
   assert.match(JSON.stringify(draftCard), /工作草稿/);
   assert.match(JSON.stringify(draftCard), /状态 · 草稿/);
   assert.ok(findIn(draftCard, "审阅并确认"));
+  state.view = {
+    ...workView,
+    work: {
+      drafts: [
+        {
+          id: "draft-card-a",
+          title: "已确认的任务",
+          status: "confirmed",
+          can_edit: false,
+        },
+      ],
+    },
+  };
+  findIn(draftCard, "审阅并确认").click();
+  assert.equal(fields.get("标题").value, "已确认的任务");
+  assert.equal(fields.get("标题").disabled, true);
+  assert.equal(findButton("确认此版本"), undefined);
+  state.view = originalView;
 
   context.openProjectWorkForm(workView, {
     conversation_id: "group:project-a",
@@ -772,11 +843,171 @@ async function checkProjectAgentForms() {
   ]);
 }
 
-Promise.all([checkInterfaceLanguage(), checkProjectAgentForms()]).then(
+async function checkProjectLiveStatus() {
+  const agent = { id: "agent", owner_id: "operator", name: "Agent" },
+    task = { id: "task", agent_id: agent.id, state: "running" },
+    work = {
+      id: "work",
+      status: "running",
+      agent_id: agent.id,
+      executions: [{ task_id: task.id }],
+    },
+    message = {
+      id: 1,
+      permission_request: {
+        id: "approval",
+        state: "pending",
+        agent_id: agent.id,
+        operation: { kind: "command", command: "Get-Location" },
+      },
+    },
+    view = {
+      project: { id: "project" },
+      capabilities: ["conversation_privacy_v2"],
+      members: [agent],
+      tasks: [task],
+      work: { items: [work] },
+      messages: [message],
+    },
+    draft = { body: "保留正在输入的内容" },
+    state = {
+      page: "project",
+      project: view.project.id,
+      dash: { user: { id: agent.owner_id } },
+      view: JSON.parse(JSON.stringify(view)),
+      drafts: new Map([["project:group", draft]]),
+    },
+    nodes = new Map(),
+    byId = (id) => {
+      if (!nodes.has(id)) nodes.set(id, element("div"));
+      return nodes.get(id);
+    },
+    composer = Object.assign(element("textarea"), {
+      value: draft.body,
+      selectionStart: 2,
+      selectionEnd: 5,
+    }),
+    document = { activeElement: composer, addEventListener() {} };
+  let modalOpen = false;
+  let rebuilds = 0;
+  let english = false;
+  byId("content").dataset.projectId = view.project.id;
+  byId("modalWrap").classList = { contains: () => !modalOpen };
+  const context = vm.createContext({
+    S: state,
+    $: byId,
+    document,
+    t: (chinese, englishValue) => (english ? englishValue : chinese),
+    FoolshipDesktop: { render: {}, components: {}, events: {} },
+    window: { addEventListener() {} },
+    el: element,
+    button: (label, click) => ({ label, click }),
+    api: async (action) => {
+      if (action === "project") return JSON.parse(JSON.stringify(view));
+      assert.equal(action, "dashboard");
+      return state.dash;
+    },
+    setInterval() {},
+    applyInterfaceLanguage() {},
+    requestAppClose() {},
+    renderAccount() {},
+    closeModal() {},
+    handleModalKeyboard() {},
+    updateProfile() {},
+    notify: (error) => assert.fail(error),
+    quitDialog: null,
+    polling: false,
+  });
+  for (const script of [projectPanels, project, runtime])
+    vm.runInContext(script, context);
+  context.renderProject = () => rebuilds++;
+  const card = context.projectWorkCard(view, "work", work, { compact: true });
+  const run = context.projectRunEntry(view, task, true);
+  const permission = context.projectPermissionCard(
+    view.project.id,
+    message,
+    agent,
+    false,
+  );
+  const status = card.querySelectorAll("[data-project-live]")[0];
+  const runStatus = run.querySelectorAll("[data-project-live]")[0];
+  const decisions = permission.children.at(-1);
+  const currentButton = decisions.children[0];
+  const inspector = element("aside");
+  inspector.scrollTop = 83;
+  inspector.append(card, run);
+  byId("content").append(inspector, permission, composer);
+
+  task.wait_reason = "machine_approval";
+  await context.refresh();
+  assert.equal(status.textContent, "状态 · 等待执行机器所有者审批");
+  assert.match(runStatus.textContent, /等待执行机器所有者审批/);
+  assert.equal(decisions.children[0], currentButton);
+  assert.equal(rebuilds, 0);
+  assert.equal(state.dirty, true);
+
+  task.wait_reason = "approval_delivery";
+  message.permission_request.state = "approved";
+  english = true;
+  await context.refresh(true);
+  assert.equal(
+    status.textContent,
+    "Status · Waiting for receiver confirmation",
+  );
+  assert.equal(
+    permission.children[0].textContent,
+    "Approved · Waiting for receiver confirmation",
+  );
+  assert.equal(permission.children.includes(decisions), false);
+  assert.equal(document.activeElement, composer);
+  assert.equal(composer.value, draft.body);
+  assert.deepEqual([composer.selectionStart, composer.selectionEnd], [2, 5]);
+  assert.equal(state.drafts.get("project:group"), draft);
+  assert.equal(inspector.scrollTop, 83);
+
+  modalOpen = true;
+  const modalField = element("input");
+  byId("modalBody").append(modalField);
+  const modalStatus = context.projectWorkStatusElement(
+    view,
+    work,
+    false,
+    "div",
+    "setting-row",
+  );
+  byId("modalBody").append(modalStatus);
+  document.activeElement = modalField;
+  task.state = "completed";
+  work.status = "delivered";
+  for (const [requestState, label] of [
+    ["delivered", "Approval delivered to the executor"],
+    ["unconfirmed", "Approved · Delivery unconfirmed"],
+    ["denied", "Request denied"],
+    ["cancelled", "Request cancelled"],
+    ["expired", "Request expired"],
+  ]) {
+    message.permission_request.state = requestState;
+    await context.refresh();
+    assert.equal(permission.children[0].textContent, label);
+  }
+  assert.equal(status.textContent, "Status · Delivered");
+  assert.equal(modalStatus.textContent, "Status · Delivered");
+  assert.equal(document.activeElement, modalField);
+  assert.equal(rebuilds, 0);
+  modalOpen = false;
+  document.activeElement = element("body");
+  await context.refresh();
+  assert.equal(rebuilds, 1);
+  assert.equal(state.dirty, false);
+}
+
+Promise.all([
+  checkInterfaceLanguage(),
+  checkProjectAgentForms(),
+  checkProjectLiveStatus(),
+]).then(
   () =>
-    console.log(
-      "UI retirement, interface language and project Agent checks passed",
-    ),
+    console.log("UI language, project Agent, and live status checks passed"),
   (error) => {
     console.error(error);
     process.exitCode = 1;

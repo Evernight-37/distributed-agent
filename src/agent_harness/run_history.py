@@ -12,14 +12,17 @@ TASK_WAIT_REASON = f"""
         WHEN task.state NOT IN ('starting','running') OR task.cancel_requested
             OR project.archived_at IS NOT NULL
             OR job.state NOT IN ('claimed','running') OR job.cancel_requested THEN NULL
-        WHEN EXISTS (
-            SELECT 1 FROM native_approvals r
+        ELSE coalesce((
+            SELECT CASE r.state WHEN 'pending' THEN 'machine_approval' ELSE 'approval_delivery' END
+            FROM native_approvals r
             WHERE r.job_id=job.id AND r.source_task_id=task.id AND r.project_id=task.project_id
-                AND r.state='pending' AND r.expires_at>?
+                AND (r.state='pending' OR (r.state='approved' AND r.delivery IN ('waiting','issued')))
+                AND r.expires_at>?
                 AND EXISTS (SELECT 1 {LIVE_JOB} AND {SAME_JOB})
-        ) THEN 'machine_approval'
-        WHEN CASE WHEN json_valid(job.result) THEN json_extract(job.result,'$.local_status') END
-            = 'workspace_busy' THEN 'workspace_busy'
+            ORDER BY r.state='pending' DESC
+            LIMIT 1
+        ), CASE WHEN (CASE WHEN json_valid(job.result) THEN json_extract(job.result,'$.local_status') END)
+                = 'workspace_busy' THEN 'workspace_busy' END)
     END
 """
 

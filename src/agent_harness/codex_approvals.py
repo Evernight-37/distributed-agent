@@ -8,15 +8,17 @@ from uuid import uuid4
 
 from agent_harness.common import read_json, write_json
 
-FEATURE = "codex_native_approvals_v1"
+FEATURE = "codex_native_approvals_v2"
 COMMAND = "item/commandExecution/requestApproval"
 FILE = "item/fileChange/requestApproval"
 REQUEST_METHODS = (COMMAND, FILE)
 REQUEST_FILE = re.compile(r"native-approval-([0-9a-f]{32})\.json")
 RESULT_FILE = "native-approval-{}-result.json"
 CANCEL_FILE = "native-approval-{}-cancel.json"
+DELIVERED_FILE = "native-approval-{}-delivered.json"
+ACKED_FILE = "native-approval-{}-acked.json"
 MAX_BYTES = 24_000
-WAIT_SECONDS = 300
+REGISTRATION_TIMEOUT_SECONDS = 30
 
 
 def operation_digest(operation):
@@ -44,13 +46,22 @@ class ApprovalMailbox:
         for request_id, (token, digest, expires) in list(self.pending.items()):
             path = self.directory / RESULT_FILE.format(token)
             result = read_json(path, {}, tolerant=True) if not path.is_symlink() else {}
-            decision = result.get("decision") if isinstance(result, dict) and result.get("digest") == digest else None
+            if not isinstance(result, dict) or result.get("digest") != digest:
+                result = {}
+            decision = result.get("decision")
+            valid_until = result.get("valid_until")
+            has_deadline = type(valid_until) in (int, float) and 0 < valid_until < float("inf")
+            if decision in ("pending", "approved") and has_deadline:
+                expires = valid_until
+                self.pending[request_id] = (token, digest, expires)
             if time.monotonic() >= expires:
                 self.cancel(request_id)
                 self.respond(request_id, "cancelled")
-            elif decision in ("approved", "denied", "cancelled"):
+            elif decision in ("denied", "cancelled", "expired") or decision == "approved" and has_deadline:
+                self.respond(request_id, "cancelled" if decision == "expired" else decision)
                 self.pending.pop(request_id)
-                self.respond(request_id, decision)
+                if decision == "approved":
+                    write_json(self.directory / DELIVERED_FILE.format(token), {"digest": digest})
 
     def submit(self, request_id, operation):
         if request_id in self.pending:
@@ -65,7 +76,7 @@ class ApprovalMailbox:
         except (OSError, TypeError, ValueError, UnicodeError):
             self.respond(request_id, "denied")
             return
-        self.pending[request_id] = (token, digest, time.monotonic() + WAIT_SECONDS)
+        self.pending[request_id] = (token, digest, time.monotonic() + REGISTRATION_TIMEOUT_SECONDS)
 
 
 class CodexApprovals(ApprovalMailbox):

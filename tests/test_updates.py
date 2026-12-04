@@ -1,8 +1,10 @@
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
@@ -252,7 +254,7 @@ class AssetTests(unittest.TestCase):
 
 class DownloadTests(unittest.TestCase):
     def _download(self, folder, data, digest, **kwargs):
-        tag = str(kwargs.pop("tag", "v2.2.0"))
+        tag = str(kwargs.pop("tag", next_version()))
         name = updates.asset_name(tag, "win32", "AMD64")
         release = release_for(name, data, digest=digest, **kwargs)
         return updates.download(
@@ -273,7 +275,7 @@ class DownloadTests(unittest.TestCase):
         digest = hashlib.sha256(data).hexdigest()
         with tempfile.TemporaryDirectory() as folder:
             record = self._download(folder, data, digest)
-            self.assertEqual(record["version"], "2.2.0")
+            self.assertEqual(record["version"], next_version().lstrip("v"))
             self.assertEqual(record["sha256"], digest)
             self.assertEqual(record["size"], len(data))
             self.assertEqual(updates.staged(folder)["file"], record["file"])
@@ -295,12 +297,21 @@ class DownloadTests(unittest.TestCase):
             self.assertIn("没有提供这个安装包的校验值", str(raised.exception))
             self.assertIsNone(updates.staged(folder))
 
+    def test_an_older_release_is_rejected_before_download(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fetch = mock.Mock()
+            with self.assertRaisesRegex(ValueError, "只能下载比当前版本更新"):
+                updates.download(folder, tag="v1.0.0", fetch=fetch)
+            fetch.assert_not_called()
+            self.assertIsNone(updates.staged(folder))
+
     def test_a_checksum_asset_is_used_when_the_digest_is_missing(self):
         import hashlib
 
         data = b"linux-tarball"
         digest = hashlib.sha256(data).hexdigest().encode()
-        name = updates.asset_name("v2.2.0", "linux", "x86_64")
+        version = next_version()
+        name = updates.asset_name(version, "linux", "x86_64")
         release = release_for(name, data, digest=None, with_sha_asset=True)
 
         def opener(request, timeout=None):
@@ -311,7 +322,7 @@ class DownloadTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             record = updates.download(
-                folder, tag="v2.2.0", fetch=lambda tag: release, opener=opener, system="linux", machine="x86_64"
+                folder, tag=version, fetch=lambda tag: release, opener=opener, system="linux", machine="x86_64"
             )
             self.assertEqual(record["sha256"], digest.decode())
 
@@ -343,31 +354,43 @@ class DownloadTests(unittest.TestCase):
         data = b"installer-bytes"
         digest = hashlib.sha256(data).hexdigest()
         with tempfile.TemporaryDirectory() as folder:
-            record = self._download(folder, data, digest, tag="v" + running_version())
+            with mock.patch.object(updates, "application_version", return_value="1.0.0"):
+                record = self._download(folder, data, digest, tag="v2.0.0")
             self.assertIsNotNone(updates.staged(folder))
-            state = updates.status(folder, force=True, fetch=lambda **k: {"tag": "v" + running_version(), "url": ""})
+            with mock.patch.object(updates, "application_version", return_value="2.0.0"):
+                state = updates.status(folder, force=True, fetch=lambda **k: {"tag": "v2.0.0", "url": ""})
             self.assertIsNone(state["staged"])
             # The leftover archive is cleaned up rather than left as an offer.
             self.assertFalse((updates.pending_dir(folder) / record["file"]).exists())
 
     def test_a_confirmed_apply_drops_the_downloaded_archive(self):
+        import hashlib
+
         with tempfile.TemporaryDirectory() as folder:
-            directory = updates.pending_dir(folder)
-            directory.mkdir(parents=True)
-            (directory / "new.zip").write_bytes(b"x")
-            write_json(
-                directory / "meta.json",
-                {"file": "new.zip", "version": next_version(), "size": 1, "sha256": "0" * 64},
-            )
-            write_json(
-                updates.apply_marker_path(folder),
-                {"from_version": "1.0", "to_version": running_version()},
-            )
-            result = updates.mark_running(folder)
+            self.addCleanup(updates.discard, folder)
+            data = b"installer"
+            version = next_version()
+            record = self._download(folder, data, hashlib.sha256(data).hexdigest(), tag=version)
+            archive = updates.pending_dir(folder) / record["file"]
+            updates._set_state(folder, status="ready", version=record["version"])
+            self.assertTrue(updates.apply(folder, target="app", spawn=FakeChild)["started"])
+            with mock.patch.object(updates, "application_version", return_value=record["version"]):
+                result = updates.mark_running(folder)
+                self.assertEqual(updates.download_state(folder)["status"], "idle")
             self.assertTrue(result["confirmed"])
-            # Nothing is left to "install again": this version is the running one.
-            self.assertFalse((directory / "meta.json").exists())
-            self.assertFalse((directory / "new.zip").exists())
+            self.assertIsNone(updates.apply_state(folder))
+            self.assertIsNone(updates.staged(folder))
+            self.assertFalse(archive.exists())
+
+    def test_a_confirmed_apply_preserves_a_newer_staged_update(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as folder:
+            data = b"installer"
+            record = self._download(folder, data, hashlib.sha256(data).hexdigest())
+            write_json(updates.apply_marker_path(folder), {"to_version": running_version()})
+            self.assertTrue(updates.mark_running(folder)["confirmed"])
+            self.assertEqual(updates.download_state(folder)["version"], record["version"])
 
     def test_a_staged_package_is_reverified_before_use(self):
         import hashlib
@@ -426,29 +449,6 @@ class HelperTests(unittest.TestCase):
             log = updates.pending_dir(folder) / "apply-helper.log"
             self.assertIn(str(log), path.read_text(encoding="utf-8"))
             self.assertTrue(log.parent.is_dir())
-
-    def test_apply_creates_the_pending_directory_when_it_is_missing(self):
-        # apply() is also called with an explicitly supplied archive, where nothing
-        # has created the pending directory beforehand.
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            target = root / "app"
-            target.mkdir()
-            (target / "Foolship.exe").write_text("old", encoding="utf-8")
-            archive = root / "new.zip"
-            with zipfile.ZipFile(archive, "w") as bundle:
-                bundle.writestr("Foolship/Foolship.exe", "new")
-            self.assertFalse(updates.pending_dir(root).is_dir())
-            result = updates.apply(
-                root / "data",
-                version="9.9.9",
-                installer=archive,
-                target=target,
-                pid=1,
-                spawn=lambda: mock.Mock(pid=2),
-            )
-            self.assertTrue(result["started"])
-            self.assertTrue(Path(result["helper"]).parent.is_dir())
 
     def test_previous_launchers_are_pruned(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -517,17 +517,18 @@ class FakeChild:
 
 
 class ApplyTests(unittest.TestCase):
-    def _stage(self, folder, data=b"installer"):
+    def _stage(self, folder, data=b"installer", version=None, name=None):
         import hashlib
 
         directory = updates.pending_dir(folder)
         directory.mkdir(parents=True, exist_ok=True)
-        target = directory / "Foolship-2.2.0-windows-x64-setup.exe"
+        version = version or next_version().lstrip("v")
+        target = directory / (name or f"Foolship-{version}-windows-x64-setup.exe")
         target.write_bytes(data)
         write_json(
             directory / "meta.json",
             {
-                "version": "2.2.0",
+                "version": version,
                 "file": target.name,
                 "size": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(),
@@ -540,6 +541,22 @@ class ApplyTests(unittest.TestCase):
             with self.assertRaises(ValueError) as raised:
                 updates.apply(folder, target="app", spawn=lambda: FakeChild())
             self.assertIn("没有已下载", str(raised.exception))
+
+    def test_force_apply_rejects_older_and_current_staged_packages(self):
+        for version in ("1.0.0", running_version()):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as folder:
+                target = self._stage(folder, version=version)
+                spawn = mock.Mock()
+                with (
+                    mock.patch.object(updates, "snapshot_before_update") as snapshot,
+                    self.assertRaisesRegex(ValueError, "只能安装比当前版本更新"),
+                ):
+                    updates.apply(folder, target="app", force=True, spawn=spawn)
+                spawn.assert_not_called()
+                snapshot.assert_not_called()
+                self.assertIsNone(updates.apply_state(folder))
+                self.assertEqual(updates.download_state(folder)["status"], "idle")
+                self.assertFalse(target.exists())
 
     def test_apply_refuses_a_tampered_package(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -570,10 +587,10 @@ class ApplyTests(unittest.TestCase):
                 return FakeChild()
 
             started = updates.apply(folder, target="app", pid=99, spawn=spawn)
-            self.assertEqual(started["version"], "2.2.0")
+            self.assertEqual(started["version"], next_version().lstrip("v"))
             self.assertEqual(len(calls), 1)
             marker = updates.apply_state(folder)
-            self.assertEqual(marker["to_version"], "2.2.0")
+            self.assertEqual(marker["to_version"], started["version"])
             helper = Path(marker["helper"])
             self.assertTrue(helper.is_file())
             text = helper.read_text(encoding="utf-8")
@@ -595,6 +612,45 @@ class ApplyTests(unittest.TestCase):
                 self.assertNotIn("/VERYSILENT", text)
             else:
                 self.assertIn("unzip", text)
+
+    def test_portable_update_writes_prune_list_for_staged_archive(self):
+        import io
+
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("Foolship/Foolship.exe", "new")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "data"
+            target = Path(folder) / "app"
+            target.mkdir()
+            (target / "Foolship.exe").write_text("old", encoding="utf-8")
+            (target / "obsolete.exe").write_text("old", encoding="utf-8")
+            self._stage(root, archive.getvalue(), name="foolship-portable.zip")
+            with mock.patch.object(updates, "install_layout", return_value="portable"):
+                result = updates.apply(root, target=target, pid=1, spawn=lambda: FakeChild())
+            prune = updates.pending_dir(root) / f"prune-{result['version']}.txt"
+            self.assertEqual(prune.read_text(encoding="utf-8"), "obsolete.exe\n")
+
+    def test_apply_backs_up_the_database_before_launching_the_installer(self):
+        from agent_harness.collaboration_store import Store
+        from tests.helpers import provision_account
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self._stage(root)
+            store = Store(root / "team-service")
+            owner = provision_account(store, "owner", bootstrap=True)
+            store.project_create(owner["id"], "Before update")
+
+            def spawn():
+                marker = updates.apply_state(root)
+                snapshot = Path(marker["snapshot"]) / store.database.name
+                self.assertTrue(snapshot.is_file())
+                with closing(sqlite3.connect(snapshot)) as copy:
+                    self.assertEqual(copy.execute("SELECT name FROM projects").fetchone(), ("Before update",))
+                return FakeChild()
+
+            updates.apply(root, target="app", spawn=spawn)
 
     def test_a_failed_spawn_leaves_no_marker(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -680,6 +736,12 @@ class MarkerTests(unittest.TestCase):
             self.assertFalse(result["confirmed"])
             self.assertEqual(result["expected"], "9.9.9")
 
+    def test_running_a_newer_release_retires_an_old_apply_marker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self._marker(folder, "1.0.0")
+            self.assertIsNone(updates.mark_running(folder))
+            self.assertIsNone(updates.apply_state(folder))
+
     def test_matching_versions_require_the_declared_package_identity(self):
         with tempfile.TemporaryDirectory() as folder:
             marker = updates.apply_marker_path(folder)
@@ -693,9 +755,7 @@ class MarkerTests(unittest.TestCase):
                 self.assertTrue(updates.mark_running(folder)["confirmed"])
                 self.assertFalse(marker.exists())
 
-    def test_a_failed_apply_stays_offerable_until_the_user_decides(self):
-        # The page offers "go back" exactly when the applied version is not
-        # running, so the record it needs must survive repeated status refreshes.
+    def test_a_failed_apply_remains_visible_until_dismissed(self):
         with tempfile.TemporaryDirectory() as folder:
             self._marker(folder, "9.9.9")
             for _ in range(3):
@@ -703,12 +763,6 @@ class MarkerTests(unittest.TestCase):
                 self.assertIsNotNone(updates.apply_state(folder))
             self.assertTrue(updates.dismiss_apply(folder)["dismissed"])
             self.assertIsNone(updates.apply_state(folder))
-
-    def test_rollback_needs_a_recorded_previous_version(self):
-        with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaises(ValueError) as raised:
-                updates.rollback(folder)
-            self.assertIn("没有可以回退", str(raised.exception))
 
 
 class DownloadGateTests(unittest.TestCase):
@@ -765,6 +819,19 @@ class DownloadGateTests(unittest.TestCase):
             with mock.patch.object(updates, "status", return_value={"status": "offline"}):
                 with self.assertRaisesRegex(ValueError, "连不上发布页"):
                     DesktopSettingsActions(self.bridge(root)).invoke("update-download", {})
+
+    def test_the_update_error_can_be_dismissed_without_a_rollback_action(self):
+        from agent_harness.api_contracts import DESKTOP_CONTROL
+        from agent_harness.desktop_api import DesktopSettingsActions
+
+        with tempfile.TemporaryDirectory() as folder:
+            write_json(updates.apply_marker_path(folder), {"to_version": next_version()})
+            actions = DesktopSettingsActions(self.bridge(Path(folder)))
+            action, payload = DESKTOP_CONTROL.validate("update-apply-dismiss", {})
+            self.assertTrue(actions.invoke(action, payload)["dismissed"])
+            self.assertIsNone(updates.apply_state(folder))
+            with self.assertRaisesRegex(ValueError, "Unknown"):
+                DESKTOP_CONTROL.validate("update-rollback", {})
 
 
 if __name__ == "__main__":

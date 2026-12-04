@@ -12,6 +12,7 @@ from pathlib import Path
 
 from agent_harness.storage import migrate_database
 from agent_harness.health import HealthCode, component, normalize_exception, report
+from agent_harness.native_approvals import OPEN_APPROVAL
 from agent_harness.run_history import run_details, task_run_fields
 
 
@@ -1194,7 +1195,7 @@ class Store:
                     db.execute("UPDATE tasks SET cancel_requested=1 WHERE id=?", (task_id,))
                 closed = db.execute(
                     "UPDATE native_approvals SET state='cancelled',decided_at=? "
-                    "WHERE source_task_id=? AND state='pending' RETURNING owner_id",
+                    f"WHERE source_task_id=? AND {OPEN_APPROVAL} RETURNING owner_id",
                     (time.time(), task_id),
                 ).fetchall()
                 if closed:

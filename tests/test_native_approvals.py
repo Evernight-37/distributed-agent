@@ -1,15 +1,17 @@
 import secrets
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from agent_harness.account_backend import AccountBackend
 from agent_harness.broker import PullBackend
-from agent_harness.codex_approvals import COMMAND, CodexApprovals
+from agent_harness.codex_approvals import COMMAND, FEATURE, CodexApprovals
 from agent_harness.collaboration_store import Store
 from agent_harness.coordinator import Coordinator
 from agent_harness.pull_worker import Connector
+from agent_harness.storage import migrate_database
 from tests.helpers import provision_account
 
 
@@ -40,7 +42,7 @@ class NativeApprovalTests(unittest.TestCase):
             },
             self.token,
         )
-        self.assertIn("codex_native_approvals_v1", snapshot["features"])
+        self.assertIn(FEATURE, snapshot["features"])
         with self.store.connect() as db:
             agent = db.execute("SELECT id,executor FROM agents WHERE node='owner-device'").fetchone()
             self.assertEqual(agent["executor"], "codex")
@@ -99,16 +101,30 @@ class NativeApprovalTests(unittest.TestCase):
             receipt = {"job": self.job, "local_id": local_id, "codex_native_approvals": True}
             server = Mock()
             approvals = CodexApprovals(path, server, "thread", "turn", True)
-            approvals.request(7, COMMAND, {"threadId": "thread", "turnId": "turn", "itemId": "first", "command": "pwd"})
-            receiver._service_native_approvals(receipt, False)
-            approvals.poll()
-            server.send.assert_not_called()
-            card = self.card()
-            self.assertEqual(card["operation"]["command"], "pwd")
-            self.store.permission_decide(self.owner, self.project, card["id"], True)
-            receiver._service_native_approvals(receipt, False)
-            approvals.poll()
-            server.send.assert_called_once_with({"id": 7, "result": {"decision": "accept"}})
+            epoch = time.time()
+            with patch("time.monotonic", return_value=100) as monotonic, patch("time.time", return_value=epoch) as wall:
+                approvals.request(
+                    7, COMMAND, {"threadId": "thread", "turnId": "turn", "itemId": "first", "command": "pwd"}
+                )
+                monotonic.return_value, wall.return_value = 120, epoch + 20
+                receiver._service_native_approvals(receipt, False)
+                approvals.poll()
+                server.send.assert_not_called()
+                card = self.card()
+                self.assertEqual(card["operation"]["command"], "pwd")
+                self.assertEqual(card["expires_at"], epoch + 320)
+
+                # The receiver has locally been waiting for 301 seconds, but
+                # the window established when the Hub showed the card is open.
+                monotonic.return_value, wall.return_value = 401, epoch + 301
+                self.store.permission_decide(self.owner, self.project, card["id"], True)
+                self.assertEqual(self.card()["state"], "approved")
+                receiver._service_native_approvals(receipt, False)
+                approvals.poll()
+                server.send.assert_called_once_with({"id": 7, "result": {"decision": "accept"}})
+                self.assertEqual(self.card()["state"], "approved")
+                receiver._service_native_approvals(receipt, True)
+                self.assertEqual(self.card()["state"], "delivered")
 
     def test_task_wait_reason_is_shared_without_approval_details(self):
         account = AccountBackend(self.store, self.backend)
@@ -153,6 +169,9 @@ class NativeApprovalTests(unittest.TestCase):
         cursor = self.store.event_cursor(self.peer)
         self.store.permission_decide(self.owner, self.project, self.card()["id"], True)
         self.assertGreater(self.store.event_cursor(self.peer), cursor)
+        self.assertEqual(task_for_peer()["wait_reason"], "approval_delivery")
+        self.assertEqual(self.request(), "approved")
+        self.assertEqual(self.request(delivered=True), "delivered")
         self.assertNotIn("wait_reason", task_for_peer())
 
     def test_dsh_native_history_retires_pending_continuation_approval(self):
@@ -196,10 +215,12 @@ class NativeApprovalTests(unittest.TestCase):
         decided = self.store.permission_decide(self.owner, self.project, card["id"], True)
         self.assertEqual(decided["state"], "approved")
         self.assertIsNone(decided["task_id"])
+        with self.assertRaises(ValueError):
+            self.request(delivered=True)
         self.assertEqual(self.request(), "approved")
         self.assertEqual(self.request(approval_id=secrets.token_hex(16)), "pending")
         self.assertEqual(self.request(cancel=True), "cancelled")
-        self.assertEqual(self.card()["state"], "approved")
+        self.assertEqual(self.card()["state"], "cancelled")
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM native_approvals").fetchone()[0], 2)
@@ -210,17 +231,74 @@ class NativeApprovalTests(unittest.TestCase):
         self.assertEqual(self.request(), "pending")
         card = self.card()
         with patch("agent_harness.native_approvals.time.time", return_value=card["expires_at"] + 1):
-            self.assertEqual(self.card()["state"], "cancelled")
+            self.assertEqual(self.card()["state"], "expired")
             self.assertNotIn("wait_reason", self.store.project_view(self.owner, self.project)["tasks"][0])
             self.assertEqual(
-                self.store.permission_decide(self.owner, self.project, card["id"], True)["state"], "cancelled"
+                self.store.permission_decide(self.owner, self.project, card["id"], True)["state"], "expired"
             )
-            self.assertEqual(self.request(), "cancelled")
+            self.assertEqual(self.request(), "expired")
         self.assertEqual(self.request(approval_id=secrets.token_hex(16)), "pending")
         self.store.cancel_task(self.owner, self.project, self.task)
         self.assertNotIn("wait_reason", self.store.project_view(self.owner, self.project)["tasks"][0])
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM native_approvals WHERE state='pending'").fetchone()[0], 0)
+
+    def test_previous_approval_history_does_not_imply_delivery(self):
+        self.assertEqual(self.request(), "pending")
+        card = self.card()
+        self.store.permission_decide(self.owner, self.project, card["id"], True)
+        with self.store.connect() as db:
+            db.execute("ALTER TABLE native_approvals DROP COLUMN delivery")
+            db.execute("PRAGMA user_version=16")
+        result = migrate_database(self.store.database, self.store.root / "backups")
+        self.assertTrue(result["backup"])
+        self.assertEqual(self.card()["state"], "unconfirmed")
+        self.assertEqual(self.request(), "cancelled")
+
+    def test_disabling_a_binding_closes_approval_even_if_reenabled_before_relay(self):
+        self.assertEqual(self.request(), "pending")
+        card = self.card()
+        self.store.permission_decide(self.owner, self.project, card["id"], True)
+        self.backend.device_api("/api/device/poll", {"bindings": []}, self.token)
+        self.backend.device_api(
+            "/api/device/poll",
+            {
+                "bindings": [
+                    {
+                        "project_id": self.project,
+                        "backend_project": "workspace",
+                        "name": "Codex agent",
+                        "model": "gpt-5.6-sol",
+                        "executor": "codex",
+                        "enabled": True,
+                    }
+                ]
+            },
+            self.token,
+        )
+        self.assertEqual(self.card()["state"], "cancelled")
+        self.assertEqual(self.request(), "cancelled")
+
+    def test_delayed_receipt_is_idempotent_after_task_end(self):
+        self.assertEqual(self.request(), "pending")
+        card = self.card()
+        expires = card["expires_at"]
+        with patch("agent_harness.native_approvals.time.time", return_value=expires - 1):
+            self.assertEqual(
+                self.store.permission_decide(self.owner, self.project, card["id"], True)["state"], "approved"
+            )
+            self.assertEqual(self.request(), "approved")
+        with patch("agent_harness.native_approvals.time.time", return_value=expires + 1):
+            self.assertEqual(self.request(), "expired")
+            self.backend.device_api(
+                "/api/device/report",
+                {"job_id": self.job["id"], "lease_id": self.job["lease_id"], "state": "failed", "result": {}},
+                self.token,
+            )
+            self.assertEqual(self.request(delivered=True), "delivered")
+            self.assertEqual(self.request(delivered=True), "delivered")
+        self.assertEqual(self.request(), "delivered")
+        self.assertEqual(self.card()["state"], "delivered")
 
     def test_request_from_other_users_private_turn_fails_closed(self):
         with self.store.connect() as db:
